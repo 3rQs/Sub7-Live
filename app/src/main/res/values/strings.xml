@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">Sub7-Live Subtitle</string>
+    <string name="btn_start">เริ่มจับเสียงระบบ</string>
+    <string name="btn_stop">หยุดจับเสียงระบบ</string>
+    <string name="status_idle">สถานะ: รอเริ่มต้น</string>
+    <string name="status_capturing">สถานะ: กำลังจับเสียงระบบอยู่...</string>
+    <string name="status_stopped">สถานะ: หยุดแล้ว</string>
+    <string name="subtitle_empty">ข้อความซับไตเติลจะปรากฏตรงนี้</string>
+    <string name="perm_audio_denied">ต้องอนุญาตการเข้าถึงเสียงถึงจะใช้งานได้</string>
+    <string name="perm_projection_denied">ไม่ได้รับอนุญาตจับภาพหน้าจอและเสียงระบบ</string>
+    <string name="api_key_missing">กรุณาใส่ Gemini API Key ใน AudioCaptureService.kt</string>
+</resources>
