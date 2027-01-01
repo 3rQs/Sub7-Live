@@ -29,12 +29,12 @@ class PipelineCoreTest {
 
     @Test
     fun transcriptDeduplicatorReturnsOnlyNewTextAfterCharacterOverlap() {
-        assertEquals("world again", TranscriptDeduplicator.deduplicate("Hello world", "world again"))
+        assertEquals("again", TranscriptDeduplicator.deduplicate("Hello world", "world again"))
     }
 
     @Test
     fun transcriptDeduplicatorHandlesWordBoundaryOverlap() {
-        assertEquals("we should go", TranscriptDeduplicator.deduplicate("I think we should", "we should go"))
+        assertEquals("go", TranscriptDeduplicator.deduplicate("I think we should", "we should go"))
     }
 
     @Test
