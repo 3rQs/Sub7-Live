@@ -2,6 +2,8 @@ name: Build Debug APK
 
 on:
   push:
+    branches: [ main, feat/sub7-live-roadmap ]
+  pull_request:
     branches: [ main ]
   workflow_dispatch:
 
@@ -17,6 +19,11 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
+
+      - name: Run unit tests
+        uses: gradle/actions/build@v3
+        with:
+          arguments: test
 
       - name: Gradle build APK
         uses: gradle/actions/build@v3
