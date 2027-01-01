@@ -239,11 +239,22 @@ class AudioCaptureService : Service() {
     }
 
     private fun publishStatus(status: String, detail: String) {
-        Log.i(TAG, "STATUS[" + status + "] " + detail)
+        val safeDetail = detail.take(3000)
+        Log.i(TAG, "STATUS[" + status + "] " + safeDetail)
+        // Keep diagnostics available after MainActivity unregisters its receiver in background.
+        val prefs = getSharedPreferences("runtime_diagnostics", MODE_PRIVATE)
+        val line = status + "  " + safeDetail
+        val previous = prefs.getString("history", "").orEmpty()
+        val history = (previous + line + "\n").takeLast(12000)
+        prefs.edit()
+            .putString("last_status", status)
+            .putString("last_detail", safeDetail)
+            .putString("history", history)
+            .apply()
         val intent = Intent(MainActivity.ACTION_RUNTIME_STATUS).apply {
             setPackage(packageName)
             putExtra("status", status)
-            putExtra("detail", detail.take(3000))
+            putExtra("detail", safeDetail)
         }
         sendBroadcast(intent)
     }
