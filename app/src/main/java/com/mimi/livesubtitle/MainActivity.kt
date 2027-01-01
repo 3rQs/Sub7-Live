@@ -8,9 +8,6 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
-import android.os.Environment
-import android.os.Handler
-import android.os.Looper
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
@@ -27,7 +24,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mediaProjectionManager: MediaProjectionManager
     private var isCapturing = false
     private val logFile: File by lazy {
-        val dir = File(Environment.getExternalStorageDirectory(), "Mimi")
+        val dir = getExternalFilesDir(null) ?: File(cacheDir, "subtitles")
         dir.mkdirs()
         val sdf = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
         File(dir, "subtitle_${sdf.format(Date())}.txt")
@@ -70,7 +67,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        registerReceiver(subtitleReceiver, IntentFilter("com.mimi.livesubtitle.NEW_SUBTITLE"))
+        registerReceiver(
+            subtitleReceiver,
+            IntentFilter("com.mimi.livesubtitle.NEW_SUBTITLE"),
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SUBTITLE) == PackageManager.PERMISSION_GRANTED ? null : "จ.mimi.livesubtitle.permission.RECEIVE_SUBTITLE"
+        )
     }
 
     override fun onStop() {
@@ -103,7 +104,6 @@ class MainActivity : AppCompatActivity() {
             putExtra("media_projection_data", data)
             putExtra("result_code", RESULT_OK)
             putExtra("log_file_path", logFile.absolutePath)
-            putExtra("gemini_api_key", "[GEMINI_API_KEY]")
         }
         ContextCompat.startForegroundService(this, serviceIntent)
         isCapturing = true
