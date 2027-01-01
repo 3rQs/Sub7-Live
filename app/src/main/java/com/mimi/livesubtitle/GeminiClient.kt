@@ -15,16 +15,17 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 
-/**
- * Gemini-Only Single Pipeline Client:
- * Direct 16 kHz Audio -> Context-Aware Thai SSE Streaming on gemini-3.5-flash-lite
- * with automatic fallback to gemini-3.8-flash on HTTP 429 and background scene memory.
- */
 object GeminiClient {
     private const val ASR_MODEL = "gemini-transcribe-1"
     private val TRANSLATION_MODELS = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash")
     private const val INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
     private const val SILENT_TOKEN = "[SILENT]"
+
+    private val TIMESTAMP_REGEX = Regex(
+        "\\b\\d{1,2}:\\d{2}(?::\\d{2})?(?:[.,]\\d{1,3})?(?:\\s*(?:-->|->|[-–—])\\s*\\d{1,2}:\\d{2}(?::\\d{2})?(?:[.,]\\d{1,3})?)?"
+    )
+    private val BRACKET_TAG_REGEX = Regex("\\[[^\\]]*\\]")
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -44,10 +45,23 @@ object GeminiClient {
     fun translationCooldownRemainingMs(): Long =
         (translationCooldownUntilMs - System.currentTimeMillis()).coerceAtLeast(0L)
 
-    /**
-     * Primary Gemini-Only method:
-     * Streams natural, context-aware Thai subtitles directly from PCM audio in 1 round-trip.
-     */
+    internal fun sanitizeSubtitle(raw: String): String {
+        val text = raw
+            .replace(TIMESTAMP_REGEX, " ")
+            .replace(BRACKET_TAG_REGEX, " ")
+            .replace("-->", " ")
+            .replace(Regex("(?i)^(thai|ไทย|subtitle)\\s*:\\s*"), "")
+            .replace(Regex("[*_`#]"), "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+        if (text.equals("SILENT", ignoreCase = true) || text.equals("NONE", ignoreCase = true)) {
+            return ""
+        }
+        return text
+    }
+
     suspend fun streamTranslateAudioDirect(
         apiKey: String,
         pcm: ByteArray,
@@ -68,26 +82,26 @@ object GeminiClient {
             )
         }
 
-        val recent = context.takeLast(6).joinToString("\n")
+        val recent = context.takeLast(6).joinToString(" ")
         val instruction = buildString {
-            append("You are a real-time Thai subtitle translator. ")
-            append("Listen carefully to the audio clip, detect the spoken language automatically, and translate ONLY the spoken dialogue into natural, conversational, accurate Thai subtitles (1-2 concise lines). ")
-            append("Match the speaker's tone, emotion, gender cues, pronouns, and relationship using both the voice and the dialogue context. ")
-            append("Do not transcribe the source language, do not repeat previous subtitles, and do not add notes, labels, or markdown. ")
-            append("CRITICAL: If the audio contains only silence, music, background noise, or unintelligible sound with no clear speech, output ONLY: $SILENT_TOKEN")
+            append("You are an ultra-fast real-time Japanese/Chinese to Thai spoken dialogue translator. ")
+            append("Listen to the audio clip (primarily Japanese or Chinese speech) and immediately translate ONLY the spoken dialogue into natural, colloquial, fluent Thai on a single line. ")
+            append("RULES:\n")
+            append("1. Write normal Thai without spaces between Thai words (ห้ามเว้นวรรคคั่นทีละคำ).\n")
+            append("2. NEVER output timestamps (like 00:00:00), numbers/codes, SRT formatting, labels, brackets, or source text.\n")
+            append("3. Match the speaker's tone, emotion, gender, and natural Thai pronouns using the voice and prior context.\n")
+            append("4. Keep it concise so it streams cleanly in real time. Do not repeat previous lines.\n")
+            append("5. If the audio has only silence, music, background noise, or no clear speech, output ONLY: $SILENT_TOKEN")
             if (sceneSummary.isNotBlank()) {
-                append("\n\nScene memory (characters, pronouns, context):\n")
-                append(sceneSummary.take(400))
+                append("\n\nScene memory:\n").append(sceneSummary.take(400))
             }
             if (recent.isNotBlank()) {
-                append("\n\nRecent Thai subtitles (for continuity only; do not repeat):\n")
-                append(recent)
+                append("\n\nPrevious Thai context (do not repeat):\n").append(recent)
             }
             if (customPrompt.isNotBlank()) {
-                append("\n\nAdditional user instructions:\n")
-                append(customPrompt.take(3000))
+                append("\n\nUser style instructions:\n").append(customPrompt.take(3000))
             }
-            append("\n\nReturn only the Thai subtitle (or $SILENT_TOKEN).")
+            append("\n\nOutput ONLY the Thai dialogue (or $SILENT_TOKEN):")
         }
 
         val audioObj = JSONObject()
@@ -109,7 +123,7 @@ object GeminiClient {
                     "generation_config",
                     JSONObject()
                         .put("temperature", 0.2)
-                        .put("max_output_tokens", 160)
+                        .put("max_output_tokens", 120)
                 )
                 .put("stream", true)
 
@@ -137,7 +151,7 @@ object GeminiClient {
                         ?: throw IOException("Streaming response body is empty")
                     val output = StringBuilder()
                     var pendingData = StringBuilder()
-                    var lastPublishedLength = 0
+                    var lastPublished = ""
 
                     suspend fun consumeEvent(raw: String) {
                         if (raw.isBlank()) return
@@ -150,15 +164,19 @@ object GeminiClient {
                         val piece = extractDeltaText(delta)
                         if (piece.isBlank()) return
                         output.append(piece)
-                        val current = output.toString().trimStart()
-                        if (current.startsWith("[SILENT", ignoreCase = true) || current.startsWith("SILENT", ignoreCase = true)) {
+
+                        val rawCurrent = output.toString().trimStart()
+                        if (rawCurrent.startsWith("[") && !rawCurrent.contains("]")) return
+                        if (rawCurrent.startsWith("[SILENT", ignoreCase = true) ||
+                            rawCurrent.startsWith("SILENT", ignoreCase = true)
+                        ) {
                             return
                         }
-                        if (current.length - lastPublishedLength >= 6 ||
-                            current.lastOrNull()?.let { it in listOf(' ', '!', '?', '.', '。', '！', '？') } == true
-                        ) {
-                            lastPublishedLength = current.length
-                            onPartial(current)
+
+                        val cleaned = sanitizeSubtitle(rawCurrent)
+                        if (cleaned.isNotBlank() && cleaned != lastPublished) {
+                            lastPublished = cleaned
+                            onPartial(cleaned)
                         }
                     }
 
@@ -174,15 +192,19 @@ object GeminiClient {
                     }
                     consumeEvent(pendingData.toString())
 
-                    val finalText = output.toString().trim()
-                    if (finalText.isBlank() ||
-                        finalText.contains(SILENT_TOKEN, ignoreCase = true) ||
-                        finalText.equals("SILENT", ignoreCase = true)
+                    val rawFinal = output.toString().trim()
+                    if (rawFinal.isBlank() ||
+                        rawFinal.contains(SILENT_TOKEN, ignoreCase = true) ||
+                        rawFinal.equals("SILENT", ignoreCase = true)
                     ) {
                         return@withContext ""
                     }
-                    onPartial(finalText)
-                    return@withContext finalText
+                    val finalClean = sanitizeSubtitle(rawFinal)
+                    if (finalClean.isBlank()) return@withContext ""
+                    if (finalClean != lastPublished) {
+                        onPartial(finalClean)
+                    }
+                    return@withContext finalClean
                 }
             } catch (error: HttpStatusException) {
                 if (error.statusCode == 429) {
@@ -206,9 +228,6 @@ object GeminiClient {
         ""
     }
 
-    /**
-     * Lightweight background call to maintain a 3-line scene memory for pronoun & term consistency.
-     */
     suspend fun summarizeSceneContext(
         apiKey: String,
         recentLines: List<String>,
@@ -216,13 +235,13 @@ object GeminiClient {
     ): String = withContext(Dispatchers.IO) {
         if (apiKey.isBlank() || recentLines.isEmpty() || isTranslationCoolingDown()) return@withContext ""
         val prompt = buildString {
-            append("Update a very short 3-line Thai scene memory for live subtitle continuity.\n")
-            append("Include only: 1) Speaker roles & Thai pronouns used 2) Recurring names/terms 3) Current situation.\n")
-            append("Be ultra-concise (under 60 words total). Return only the 3 lines.\n")
+            append("Update a very short 3-line Thai scene memory for live JP/ZH->TH subtitle continuity.\n")
+            append("Include only: 1) Speaker roles & Thai pronouns 2) Recurring names/terms 3) Current situation.\n")
+            append("Under 60 words total. Return only the 3 lines.\n")
             if (previousSummary.isNotBlank()) {
                 append("\nPrevious memory:\n").append(previousSummary)
             }
-            append("\n\nLatest translated lines:\n").append(recentLines.joinToString("\n"))
+            append("\n\nLatest lines:\n").append(recentLines.joinToString("\n"))
         }
         val payload = JSONObject()
             .put("model", TRANSLATION_MODELS.first())

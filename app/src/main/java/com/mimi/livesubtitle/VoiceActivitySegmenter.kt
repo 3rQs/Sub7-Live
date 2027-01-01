@@ -4,17 +4,17 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.sqrt
 
 /**
- * Segments speech intervals using a band-limited energy/ZCR detector while:
- * 1) Preserving a 250ms pre-roll buffer so opening syllables are never clipped.
- * 2) Writing clean raw PCM to the output buffer so consonants stay crisp at 16 kHz.
- * 3) Applying a Smart Split: after softLimitMs, shorter pauses trigger a cut to keep latency low.
+ * Low-latency VAD tuned for continuous JP/ZH live subtitles:
+ * - 200ms pre-roll preserves opening syllables
+ * - 240ms silence cut (tightens to 120ms after 1.6s soft limit)
+ * - 2.6s hard cap so subtitles never lag behind fast speakers
  */
 internal class VoiceActivitySegmenter(
     private val sampleRate: Int,
-    private val silenceThresholdMs: Double = 380.0,
-    private val maxUtteranceMs: Double = 4200.0,
-    private val softLimitMs: Double = 2800.0,
-    private val preRollMs: Double = 250.0
+    private val silenceThresholdMs: Double = 240.0,
+    private val maxUtteranceMs: Double = 2600.0,
+    private val softLimitMs: Double = 1600.0,
+    private val preRollMs: Double = 200.0
 ) {
     private val utterance = ByteArrayOutputStream()
     private val preRollChunks = ArrayDeque<ByteArray>()
@@ -38,7 +38,6 @@ internal class VoiceActivitySegmenter(
         var previousSign = 0
         val samples = byteCount / 2
 
-        // Band-pass filter used ONLY for VAD detection, not to distort audio sent to Gemini.
         val lowPassAlpha = if (sampleRate <= 16000) 0.65 else 0.38
         for (i in 0 until samples) {
             val offset = i * 2
@@ -73,7 +72,6 @@ internal class VoiceActivitySegmenter(
                 speechMs = 0.0
                 silenceMs = 0.0
                 utterance.reset()
-                // Prepend pre-roll audio so first syllable is preserved
                 while (preRollChunks.isNotEmpty()) {
                     utterance.write(preRollChunks.removeFirst())
                 }
@@ -90,7 +88,7 @@ internal class VoiceActivitySegmenter(
         }
 
         val effectiveSilenceMs = if (speechMs >= softLimitMs) {
-            minOf(silenceThresholdMs, 180.0)
+            minOf(silenceThresholdMs, 120.0)
         } else {
             silenceThresholdMs
         }
@@ -114,7 +112,7 @@ internal class VoiceActivitySegmenter(
     }
 
     private fun finish(): ByteArray? {
-        val result = if (speaking && speechMs >= 220.0) utterance.toByteArray() else null
+        val result = if (speaking && speechMs >= 180.0) utterance.toByteArray() else null
         utterance.reset()
         speaking = false
         speechMs = 0.0

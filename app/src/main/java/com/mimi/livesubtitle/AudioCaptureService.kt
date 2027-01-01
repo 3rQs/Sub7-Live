@@ -84,26 +84,23 @@ class AudioCaptureService : Service() {
         geminiApiKey = intent?.getStringExtra("gemini_api_key")
         translationPrompt = intent?.getStringExtra("translation_prompt").orEmpty()
 
-        publishStatus("STARTING", "กำลังเริ่ม MediaProjection Service (Gemini-Only 16kHz Streaming)")
+        publishStatus("STARTING", "กำลังเริ่มจับเสียงระบบ (Gemini Live JP/ZH->TH)")
         if (data == null || resultCode != android.app.Activity.RESULT_OK) {
-            publishStatus("ERROR", "E_CAPTURE_PERMISSION_DENIED: ไม่มีผลอนุญาต MediaProjection จากหน้าระบบ")
-            Log.e(TAG, "Missing MediaProjection permission result")
+            publishStatus("ERROR", "E_CAPTURE_PERMISSION_DENIED: ไม่มีผลอนุญาต MediaProjection")
             stopSelf(startId)
             return START_NOT_STICKY
         }
 
         startForeground(
             NOTIFICATION_ID,
-            buildNotification("Sub7-Live Subtitle", "กำลังจับเสียงระบบ (Gemini Live)..."),
+            buildNotification("Sub7-Live Subtitle", "กำลังแปลซับสด (JP/ZH -> TH)..."),
             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         )
 
         try {
-            publishStatus("PROJECTION", "กำลังขอ MediaProjection")
             val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection = manager.getMediaProjection(resultCode, data)
             if (mediaProjection != null) {
-                publishStatus("PROJECTION_OK", "ได้รับสิทธิ์จับเสียงระบบแล้ว")
                 showOverlay()
                 startAudioCapture()
             } else {
@@ -113,7 +110,6 @@ class AudioCaptureService : Service() {
             }
         } catch (error: Exception) {
             publishStatus("ERROR", "E_PROJECTION_INIT_FAILED: " + (error.message ?: error.javaClass.simpleName))
-            Log.e(TAG, "Failed to initialize MediaProjection or capture service", error)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
         }
@@ -148,15 +144,13 @@ class AudioCaptureService : Service() {
         overlayController = controller
         controller.show(settingsStore.load())
         controller.updateStatusColor(Color.rgb(15, 159, 110))
-        publishStatus("OVERLAY_OK", "สร้างหน้าต่างลอยแล้ว")
     }
 
     private fun startAudioCapture() {
         val projection = mediaProjection ?: run {
-            publishStatus("ERROR", "E_CAPTURE_PROJECTION_NULL: ไม่มี MediaProjection สำหรับ AudioRecord")
+            publishStatus("ERROR", "E_CAPTURE_PROJECTION_NULL: ไม่มี MediaProjection")
             return
         }
-        publishStatus("AUDIO_INIT", "เตรียม AudioRecord 16 kHz + Gemini Direct Streaming")
 
         val channel = Channel<ByteArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         utteranceChannel = channel
@@ -165,15 +159,12 @@ class AudioCaptureService : Service() {
             for (pcm in channel) {
                 if (GeminiClient.isTranslationCoolingDown()) {
                     val waitSeconds = GeminiClient.translationCooldownRemainingMs() / 1000L
-                    publishStatus(
-                        "PIPELINE_PAUSED_QUOTA",
-                        "TRANSLATION_QUOTA_COOLDOWN: พักชั่วคราว เหลือ ${waitSeconds}s"
-                    )
+                    publishStatus("PIPELINE_PAUSED_QUOTA", "พักโควต้าชั่วคราว เหลือ ${waitSeconds}s")
                     continue
                 }
 
                 val startedAt = SystemClock.elapsedRealtime()
-                publishStatus("PIPELINE_STREAMING", "GEMINI_LIVE: ส่งเสียง ${pcm.size} bytes (16kHz) + context ${contextBuffer.snapshot().size} turns")
+                publishStatus("PIPELINE_STREAMING", "กำลังสตรีมแปลเสียง ${pcm.size} bytes...")
 
                 val translated = try {
                     GeminiClient.streamTranslateAudioDirect(
@@ -184,35 +175,33 @@ class AudioCaptureService : Service() {
                         sceneSummary = contextBuffer.sceneSummary(),
                         customPrompt = translationPrompt
                     ) { partial ->
-                        val cleanPartial = partial.removePrefix("Thai:").removePrefix("ไทย:").trim()
-                        if (cleanPartial.isNotBlank()) {
-                            withContext(Dispatchers.Main) { previewSubtitle("[live]", cleanPartial) }
+                        if (partial.isNotBlank()) {
+                            withContext(Dispatchers.Main) { previewSubtitle(partial) }
                         }
-                    }.trim()
+                    }
                 } catch (error: Exception) {
                     val status = if (error is GeminiClient.TranslationQuotaException) {
                         "TRANSLATION_QUOTA_EXCEEDED"
                     } else {
                         "DIRECT_STREAM_ERROR"
                     }
-                    publishStatus(status, "GEMINI_LIVE_FAILED: ${error.message ?: error.javaClass.simpleName}")
+                    publishStatus(status, error.message ?: error.javaClass.simpleName)
                     Log.e(TAG, "Gemini direct audio streaming failed", error)
                     ""
                 }
 
                 lastTranslationLatencyMs = SystemClock.elapsedRealtime() - startedAt
-                val clean = translated.removePrefix("Thai:").removePrefix("ไทย:").trim()
+                val clean = GeminiClient.sanitizeSubtitle(translated)
                 if (clean.isBlank()) {
-                    publishStatus("PIPELINE_SILENT", "SKIP_SILENT: ข้ามเสียงเงียบ/BGM (${lastTranslationLatencyMs}ms)")
+                    publishStatus("PIPELINE_SILENT", "ข้ามเสียงเงียบ/BGM (${lastTranslationLatencyMs}ms)")
                     continue
                 }
 
                 contextBuffer.add(clean)
-                publishStatus("PIPELINE_OVERLAY", "GEMINI_LIVE_OK: ${lastTranslationLatencyMs}ms | อัปเดตซับแล้ว")
-                withContext(Dispatchers.Main) { broadcastSubtitle("[live]", clean) }
+                publishStatus("PIPELINE_OVERLAY", "LIVE=${lastTranslationLatencyMs}ms")
+                withContext(Dispatchers.Main) { broadcastSubtitle(clean) }
                 appendLog(clean)
 
-                // Async background scene memory refresh every 12 utterances (zero added subtitle latency)
                 if (contextBuffer.totalAdded() % 12 == 0) {
                     val snapshot = contextBuffer.snapshot()
                     val prevSummary = contextBuffer.sceneSummary()
@@ -221,7 +210,6 @@ class AudioCaptureService : Service() {
                         val updatedSummary = GeminiClient.summarizeSceneContext(key, snapshot, prevSummary)
                         if (updatedSummary.isNotBlank()) {
                             contextBuffer.updateSceneSummary(updatedSummary)
-                            publishStatus("SCENE_MEMORY_OK", "อัปเดตบริบทฉากแล้ว")
                         }
                     }
                 }
@@ -238,7 +226,7 @@ class AudioCaptureService : Service() {
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBufferSize <= 0) {
-            publishStatus("ERROR", "E_AUDIO_BUFFER_INVALID: AudioRecord buffer size ไม่ถูกต้อง: $minBufferSize")
+            publishStatus("ERROR", "AudioRecord buffer size ไม่ถูกต้อง: $minBufferSize")
             stopSelf()
             return
         }
@@ -258,7 +246,7 @@ class AudioCaptureService : Service() {
         audioRecord = recorder
         recorder.startRecording()
         if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            publishStatus("ERROR", "E_AUDIO_RECORD_START_FAILED: AudioRecord ไม่เข้าสู่สถานะ RECORDING")
+            publishStatus("ERROR", "AudioRecord ไม่เข้าสู่สถานะ RECORDING")
             recorder.release()
             audioRecord = null
             stopSelf()
@@ -266,30 +254,22 @@ class AudioCaptureService : Service() {
         }
 
         isRunning = true
-        publishStatus("AUDIO_RUNNING", "AudioRecord 16 kHz เริ่มแล้ว — รอเสียง Playback")
+        publishStatus("AUDIO_RUNNING", "เริ่มจับเสียง 16 kHz แล้ว")
 
         captureThread = thread(name = "AudioCaptureThread", isDaemon = true) {
             val segmenter = VoiceActivitySegmenter(
                 sampleRate = SAMPLE_RATE,
-                silenceThresholdMs = 380.0,
-                maxUtteranceMs = 4200.0,
-                softLimitMs = 2800.0,
-                preRollMs = 250.0
+                silenceThresholdMs = 240.0,
+                maxUtteranceMs = 2600.0,
+                softLimitMs = 1600.0,
+                preRollMs = 200.0
             )
             val buffer = ByteArray(maxOf(minBufferSize, 2048))
-            var totalBytes = 0L
-            var readChunks = 0L
-            var silentChunks = 0L
-            var vadSegments = 0L
             var droppedUtterances = 0L
-            var rmsSum = 0.0
-            var lastMetricsAt = System.currentTimeMillis()
             try {
                 while (isRunning && !Thread.currentThread().isInterrupted) {
                     val read = recorder.read(buffer, 0, buffer.size)
                     if (read > 0) {
-                        totalBytes += read
-                        readChunks++
                         var sumSquares = 0.0
                         var samples = 0
                         var offset = 0
@@ -300,48 +280,25 @@ class AudioCaptureService : Service() {
                             samples++
                             offset += 2
                         }
-                        val rms = if (samples > 0) sqrt(sumSquares / samples) else 0.0
-                        lastAudioRms = rms
-                        rmsSum += rms
-                        if (rms < 40.0) silentChunks++
+                        lastAudioRms = if (samples > 0) sqrt(sumSquares / samples) else 0.0
 
                         segmenter.push(buffer, read).forEach { utterance ->
-                            vadSegments++
-                            publishStatus("VAD_SPEECH", "VAD ตัดช่วงเสียงพูด ${utterance.size} bytes")
+                            publishStatus("VAD_SPEECH", "จับเสียงพูด ${utterance.size} bytes")
                             if (channel.trySend(utterance).isFailure) {
                                 droppedUtterances++
-                                Log.w(TAG, "Translation queue full; utterance dropped (total=$droppedUtterances)")
                             }
                         }
-
-                        val now = System.currentTimeMillis()
-                        if (now - lastMetricsAt >= 5_000L) {
-                            val averageRms = if (readChunks > 0) rmsSum / readChunks else 0.0
-                            publishStatus(
-                                "AUDIO_METRICS",
-                                "16kHz | ${totalBytes / 1024} KB | RMS=${averageRms.toInt()} | " +
-                                    "LIVE=${lastTranslationLatencyMs}ms | VAD=$vadSegments | drop=$droppedUtterances"
-                            )
-                            lastMetricsAt = now
-                        }
                     } else if (read < 0) {
-                        publishStatus("ERROR", "E_AUDIO_READ_FAILED: AudioRecord.read returned $read")
+                        publishStatus("ERROR", "AudioRecord.read returned $read")
                         break
                     }
                 }
                 segmenter.flush()?.let { finalUtterance ->
-                    if (channel.trySend(finalUtterance).isFailure) {
-                        droppedUtterances++
-                    }
+                    channel.trySend(finalUtterance)
                 }
             } catch (error: Exception) {
-                publishStatus("ERROR", "E_CAPTURE_LOOP_FAILED: " + (error.message ?: error.javaClass.simpleName))
-                Log.e(TAG, "Audio capture loop failed", error)
+                publishStatus("ERROR", error.message ?: error.javaClass.simpleName)
             } finally {
-                publishStatus(
-                    "AUDIO_SUMMARY",
-                    "สิ้นสุดการจับเสียง: ${totalBytes / 1024} KB | VAD=$vadSegments | drop=$droppedUtterances"
-                )
                 runCatching { recorder.stop() }
                 recorder.release()
                 if (audioRecord === recorder) audioRecord = null
@@ -350,59 +307,50 @@ class AudioCaptureService : Service() {
     }
 
     private fun publishStatus(status: String, detail: String) {
-        val safeDetail = detail.take(3000)
+        val safeDetail = detail.take(300)
         Log.i(TAG, "STATUS[$status] $safeDetail")
-        val prefs = getSharedPreferences("runtime_diagnostics", MODE_PRIVATE)
-        val line = "$status  $safeDetail"
-        val previous = prefs.getString("history", "").orEmpty()
-        val history = (previous + line + "\n").takeLast(12000)
-        prefs.edit()
+        getSharedPreferences("runtime_diagnostics", MODE_PRIVATE).edit()
             .putString("last_status", status)
             .putString("last_detail", safeDetail)
-            .putString("history", history)
             .apply()
-        val intent = Intent(MainActivity.ACTION_RUNTIME_STATUS).apply {
+        sendBroadcast(Intent(MainActivity.ACTION_RUNTIME_STATUS).apply {
             setPackage(packageName)
             putExtra("status", status)
             putExtra("detail", safeDetail)
-        }
-        sendBroadcast(intent)
+        })
     }
 
-    private fun previewSubtitle(source: String, partial: String) {
+    private fun previewSubtitle(partial: String) {
         if (partial.isBlank()) return
-        val previewSource = joinSubtitleText(sourceTranscript, source)
-        val previewOutput = joinSubtitleText(translatedTranscript, partial)
+        val previewOutput = joinWithSingleSpace(translatedTranscript, partial)
         subtitleSequence += 1
-        overlayController?.updateTranscripts(previewSource, previewOutput, subtitleSequence)
+        overlayController?.updateTranscripts("", previewOutput, subtitleSequence)
     }
 
-    private fun broadcastSubtitle(source: String, translated: String) {
-        val intent = Intent(MainActivity.ACTION_NEW_SUBTITLE).apply {
+    private fun broadcastSubtitle(translated: String) {
+        sendBroadcast(Intent(MainActivity.ACTION_NEW_SUBTITLE).apply {
             setPackage(packageName)
             putExtra("subtitle_text", translated)
-        }
-        sendBroadcast(intent)
-        sourceTranscript = joinSubtitleText(sourceTranscript, source)
-        translatedTranscript = joinSubtitleText(translatedTranscript, translated)
+        })
+        translatedTranscript = joinWithSingleSpace(translatedTranscript, translated)
         subtitleSequence += 1
-        publishStatus("PIPELINE_OVERLAY", "OVERLAY_UPDATED: seq=$subtitleSequence | LIVE=${lastTranslationLatencyMs}ms")
-        overlayController?.updateTranscripts(sourceTranscript, translatedTranscript, subtitleSequence)
+        overlayController?.updateTranscripts("", translatedTranscript, subtitleSequence)
     }
 
-    private fun joinSubtitleText(existing: String, next: String): String {
-        val left = existing.trimEnd()
+    /**
+     * Joins finished sentences with exactly ONE space so subtitles flow continuously.
+     */
+    private fun joinWithSingleSpace(existing: String, next: String): String {
+        val left = existing.trim()
         val right = next.trim()
-        if (right.isBlank()) return existing
+        if (right.isBlank()) return left
         if (left.isBlank()) return right
-        val separator = if (left.lastOrNull()?.isWhitespace() == true) "" else " "
-        return (left + separator + right).takeLast(12000)
+        return "$left $right".takeLast(6000)
     }
 
     private fun appendLog(text: String) {
         logFilePath?.let { path ->
-            runCatching { FileWriter(File(path), true).use { it.append(text).append("\n") } }
-                .onFailure { Log.e(TAG, "Could not append subtitle log", it) }
+            runCatching { FileWriter(File(path), true).use { it.append(text).append(" ") } }
         }
     }
 
@@ -422,7 +370,7 @@ class AudioCaptureService : Service() {
     }
 
     override fun onDestroy() {
-        publishStatus("STOPPED", "AudioCaptureService หยุดทำงาน")
+        publishStatus("STOPPED", "หยุดการทำงานแล้ว")
         isRunning = false
         utteranceChannel?.close()
         utteranceChannel = null

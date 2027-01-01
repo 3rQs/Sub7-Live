@@ -1,10 +1,5 @@
 package com.mimi.livesubtitle
 
-/**
- * Retains recent Thai subtitle turns for dialogue continuity plus an optional
- * background scene summary (characters, pronouns, ongoing situation).
- * Default capacity remains 3 for unit test compatibility; AudioCaptureService uses 6.
- */
 internal class TranslationContextBuffer(private val capacity: Int = 3) {
     private val values = ArrayDeque<String>()
     private var sceneNote: String = ""
