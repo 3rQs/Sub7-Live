@@ -21,7 +21,7 @@ class AudioCaptureService : Service() {
 
     private var mediaProjection: MediaProjection? = null
     private var audioRecord: AudioRecord? = null
-    private var captureThread: Thread? = null
+    private var captureThread: kotlin.concurrent.Thread? = null
     private var isRunning = false
     private var logFilePath: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -78,7 +78,7 @@ class AudioCaptureService : Service() {
                 val read = audioRecord!!.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     val pcmData = java.util.Arrays.copyOf(buffer, read)
-                    GeminiClient.sendAudio(pcmData, sampleRate) ?: run {
+                    GeminiClient.sendAudio(this@AudioCaptureService, pcmData, sampleRate) ?: run {
                         Log.w("Sub7Live", "Gemini returned empty result")
                     }
                 }
