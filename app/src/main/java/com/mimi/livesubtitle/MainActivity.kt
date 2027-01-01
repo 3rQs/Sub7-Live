@@ -13,6 +13,8 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
+import android.text.InputType
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -23,11 +25,13 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.mimi.livesubtitle.data.SettingsStore
+import com.mimi.livesubtitle.data.GeminiKeyStore
 import com.mimi.livesubtitle.data.UserSettings
 
 class MainActivity : AppCompatActivity() {
     private lateinit var projectionManager: MediaProjectionManager
     private val settingsStore by lazy { SettingsStore(this) }
+    private val geminiKeyStore by lazy { GeminiKeyStore(this) }
     private var isCapturing = false
     private var pendingStartAfterOverlayPermission = false
     private lateinit var startButton: Button
@@ -108,6 +112,28 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(statusText)
 
+        root.addView(sectionTitle("Google Gemini API Key"))
+        val apiKeyInput = EditText(this).apply {
+            hint = "วาง Gemini API Key (จัดเก็บแบบเข้ารหัส)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.LTGRAY)
+        }
+        root.addView(apiKeyInput, matchWidth())
+        root.addView(Button(this).apply {
+            text = "บันทึก API Key แบบเข้ารหัส"
+            setOnClickListener {
+                val value = apiKeyInput.text?.toString().orEmpty().trim()
+                if (value.isBlank()) Toast.makeText(this@MainActivity, "กรุณาวาง API Key ก่อนบันทึก", Toast.LENGTH_SHORT).show()
+                else {
+                    geminiKeyStore.save(value)
+                    apiKeyInput.text?.clear()
+                    Toast.makeText(this@MainActivity, "บันทึก API Key แล้ว", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }, matchWidth())
+
         val heading = sectionTitle("การตั้งค่าหน้าต่างลอย")
         root.addView(heading)
         val s = settingsStore.load()
@@ -123,11 +149,8 @@ class MainActivity : AppCompatActivity() {
         }) { value ->
             saveSettings { current -> current.copy(overlayAutoHideMs = value.toLong()) }
         }
-        addSwitch(root, "แสดงต้นฉบับคู่กับคำแปล", s.bilingual) { checked ->
-            saveSettings { it.copy(bilingual = checked) }
-        }
         root.addView(TextView(this).apply {
-            text = "หมายเหตุ: Repo รุ่นนี้ยังไม่มีผลลัพธ์เสียงอ่านคำแปล และยังไม่ได้ส่งข้อความต้นฉบับแยกจากคำแปล จึงยังไม่เปิดตัวเลือกเสียงอ่านและโหมดสองภาษาให้ใช้งานจริง"
+            text = "ตรวจจับภาษาต้นทางอัตโนมัติ และแสดงคำแปลภาษาไทยเท่านั้น"
             textSize = 12f
             setTextColor(Color.LTGRAY)
             setPadding(0, dp(4), 0, dp(8))
@@ -150,7 +173,7 @@ class MainActivity : AppCompatActivity() {
         presets.addView(Button(this).apply {
             text = "Readable"
             setOnClickListener {
-                saveSettings { it.copy(fontSizeSp = 22f, backgroundAlpha = 0.78f, bilingual = true) }
+                saveSettings { it.copy(fontSizeSp = 22f, backgroundAlpha = 0.78f, bilingual = false) }
                 Toast.makeText(this@MainActivity, "ใช้ Readable แล้ว", Toast.LENGTH_SHORT).show()
                 rebuildSettingsScreen()
             }
@@ -265,11 +288,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startCapture(data: Intent) {
+        val apiKey = geminiKeyStore.read()
+        if (apiKey.isBlank()) {
+            Toast.makeText(this, "กรุณาบันทึก Gemini API Key ก่อนเริ่มแปล", Toast.LENGTH_LONG).show()
+            return
+        }
         val serviceIntent = Intent(this, AudioCaptureService::class.java).apply {
             putExtra("media_projection_data", data)
             putExtra("result_code", RESULT_OK)
             putExtra("log_file_path", getLogFilePath())
-            putExtra("gemini_api_key", "[GEMINI_API_KEY]")
+            putExtra("gemini_api_key", apiKey)
         }
         ContextCompat.startForegroundService(this, serviceIntent)
         isCapturing = true
