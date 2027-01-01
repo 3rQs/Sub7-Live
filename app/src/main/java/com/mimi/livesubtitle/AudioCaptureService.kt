@@ -134,7 +134,6 @@ class AudioCaptureService : Service() {
             .setEncoding(audioFormat)
             .build()
         val recorder = AudioRecord.Builder()
-            .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
             .setAudioFormat(format)
             .setBufferSizeInBytes(minBufferSize * 2)
             .setPlaybackCaptureConfig(config)
