@@ -97,7 +97,7 @@ object GeminiClient {
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        client.newCall(request).execute().use { response ->
+        return client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 Log.e(TAG, "$stage HTTP ${response.code}: ${body.take(1200)}")
