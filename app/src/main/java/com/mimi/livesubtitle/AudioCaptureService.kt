@@ -154,21 +154,32 @@ class AudioCaptureService : Service() {
         utteranceChannel = channel
         serviceScope.launch {
             for (pcm in channel) {
-                publishStatus("GEMINI_REQUEST", "ส่งเสียงไป Gemini เพื่อแปล")
-                val translated = try {
-                    GeminiClient.translateAudio(
-                        geminiApiKey.orEmpty(), pcm, SAMPLE_RATE, contextBuffer.snapshot()
-                    )?.trim().orEmpty()
+                publishStatus("ASR_REQUEST", "ส่งเสียง ${pcm.size} bytes ไป Gemini Transcribe 1")
+                val transcript = try {
+                    GeminiClient.transcribeAudio(geminiApiKey.orEmpty(), pcm, SAMPLE_RATE).trim()
                 } catch (error: Exception) {
-                    publishStatus("ERROR", "Gemini: " + (error.message ?: error.javaClass.simpleName))
-                    Log.e(TAG, "Gemini translation failed", error)
+                    publishStatus("ASR_ERROR", error.message ?: error.javaClass.simpleName)
+                    Log.e(TAG, "ASR request failed", error)
+                    ""
+                }
+                if (transcript.isBlank()) continue
+                publishStatus("ASR_OK", "ถอดเสียงสำเร็จ ${transcript.length} ตัวอักษร")
+
+                publishStatus("TRANSLATION_REQUEST", "ส่งข้อความจาก ASR ไป Gemini 3.8 Flash")
+                val translated = try {
+                    GeminiClient.translateText(
+                        geminiApiKey.orEmpty(), transcript, contextBuffer.snapshot()
+                    ).trim()
+                } catch (error: Exception) {
+                    publishStatus("TRANSLATION_ERROR", error.message ?: error.javaClass.simpleName)
+                    Log.e(TAG, "Thai translation request failed", error)
                     ""
                 }
                 if (translated.isNotBlank()) {
                     val clean = translated.removePrefix("Thai:").removePrefix("ไทย:").trim()
                     if (clean.isNotBlank()) {
                         contextBuffer.add(clean)
-                        publishStatus("GEMINI_OK", "ได้รับคำแปลภาษาไทยแล้ว")
+                        publishStatus("TRANSLATION_OK", "แปลเป็นภาษาไทยสำเร็จ ${clean.length} ตัวอักษร")
                         withContext(Dispatchers.Main) { broadcastSubtitle(clean) }
                         appendLog(clean)
                     }
