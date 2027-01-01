@@ -60,6 +60,9 @@ class AudioCaptureService : Service() {
     private var lastAudioRms = 0.0
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var utteranceChannel: Channel<ByteArray>? = null
+    private var liveAudioChannel: Channel<ByteArray>? = null
+    private var liveTranslationClient: GeminiLiveTranslationClient? = null
+    private val liveTurnText = StringBuilder()
     private val contextBuffer = TranslationContextBuffer()
 
     private val settingsReceiver = object : BroadcastReceiver() {
@@ -164,11 +167,47 @@ class AudioCaptureService : Service() {
             return
         }
         publishStatus("AUDIO_INIT", "กำลังเตรียม AudioPlaybackCapture และ AudioRecord")
-        // Keep only a short recent backlog; old utterances must not trail the video.
-        val channel = Channel<ByteArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        utteranceChannel = channel
+        // Continuous cloud translation replaces VAD -> ASR -> translate serial requests.
+        val channel = Channel<ByteArray>(capacity = 20, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        liveAudioChannel = channel
+        val liveClient = GeminiLiveTranslationClient(
+            apiKey = geminiApiKey.orEmpty(),
+            customPrompt = translationPrompt,
+            onSourceText = { source -> publishStatus("LIVE_SOURCE_TEXT", source.take(240)) },
+            onTranslatedText = { delta ->
+                synchronized(liveTurnText) {
+                    liveTurnText.append(delta)
+                    mainHandler.post { previewSubtitle("", liveTurnText.toString()) }
+                }
+            },
+            onTurnComplete = {
+                val completed = synchronized(liveTurnText) {
+                    liveTurnText.toString().trim().also { liveTurnText.setLength(0) }
+                }
+                if (completed.isNotBlank()) {
+                    serviceScope.launch {
+                        contextBuffer.add(completed)
+                        withContext(Dispatchers.Main) { broadcastSubtitle("", completed) }
+                        appendLog(completed)
+                    }
+                }
+            },
+            onStatus = { state, detail -> publishStatus(state, detail) }
+        )
+        liveTranslationClient = liveClient
         serviceScope.launch {
-            for (pcm in channel) {
+            try {
+                withContext(Dispatchers.IO) { liveClient.connect() }
+                for (pcm in channel) withContext(Dispatchers.IO) { liveClient.sendPcm44100(pcm) }
+            } catch (error: Exception) {
+                publishStatus("LIVE_PIPELINE_ERROR", error.message ?: error.javaClass.simpleName)
+                Log.e(TAG, "Live translation pipeline failed", error)
+            }
+        }
+        val channelUnused = Channel<ByteArray>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        utteranceChannel = channelUnused
+        serviceScope.launch {
+            for (pcm in channelUnused) {
                 if (GeminiClient.isTranslationCoolingDown()) {
                     val waitSeconds = GeminiClient.translationCooldownRemainingMs() / 1000L
                     publishStatus(
@@ -345,13 +384,10 @@ class AudioCaptureService : Service() {
                         rmsSum += rms
                         if (rms < 40.0) silentChunks++
 
-                        segmenter.push(buffer, read).forEach { utterance ->
+                        channel.trySend(buffer.copyOf(read)).onFailure { droppedUtterances++ }
+                        segmenter.push(buffer, read).forEach {
                             vadSegments++
-                            publishStatus("VAD_SPEECH", "VAD พบช่วงเสียงพูด ${utterance.size} bytes")
-                            if (channel.trySend(utterance).isFailure) {
-                                droppedUtterances++
-                                Log.w(TAG, "Translation queue full; utterance dropped (total=$droppedUtterances)")
-                            }
+                            publishStatus("VAD_SPEECH", "VAD พบเสียงพูด — ส่งเสียงเข้า Live stream ต่อเนื่อง")
                         }
 
                         val now = System.currentTimeMillis()
@@ -371,12 +407,7 @@ class AudioCaptureService : Service() {
                         break
                     }
                 }
-                segmenter.flush()?.let { finalUtterance ->
-                    if (channel.trySend(finalUtterance).isFailure) {
-                        droppedUtterances++
-                        publishStatus("AUDIO_QUEUE_DROP", "ทิ้งช่วงเสียงสุดท้ายเพราะคิวเต็ม; รวม $droppedUtterances ครั้ง")
-                    }
-                }
+                segmenter.flush()
             } catch (error: Exception) {
                 publishStatus("ERROR", "E_CAPTURE_LOOP_FAILED: " + (error.message ?: error.javaClass.simpleName))
                 Log.e(TAG, "Audio capture loop failed", error)
@@ -474,6 +505,10 @@ class AudioCaptureService : Service() {
         isRunning = false
         utteranceChannel?.close()
         utteranceChannel = null
+        liveAudioChannel?.close()
+        liveAudioChannel = null
+        runCatching { liveTranslationClient?.close() }
+        liveTranslationClient = null
         runCatching { audioRecord?.stop() }
         captureThread?.interrupt()
         runCatching { captureThread?.join(500) }
