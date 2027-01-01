@@ -229,9 +229,7 @@ class AudioCaptureService : Service() {
         utteranceChannel = null
         runCatching { audioRecord?.stop() }
         captureThread?.interrupt()
-        runCatching { audioRecord?.stop() }
-        audioRecord?.release()
-        audioRecord = null
+        runCatching { captureThread?.join(500) }
         serviceScope.cancel()
         mediaProjection?.stop()
         mediaProjection = null
