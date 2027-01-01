@@ -141,7 +141,7 @@ object GeminiClient {
             val output = StringBuilder()
             var pendingData = StringBuilder()
             var lastPublishedLength = 0
-            fun consumeEvent(raw: String) {
+            suspend fun consumeEvent(raw: String) {
                 if (raw.isBlank()) return
                 val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
                 val eventType = json.optString("event_type")
@@ -156,7 +156,7 @@ object GeminiClient {
                 val current = output.toString()
                 if (current.length - lastPublishedLength >= 8 || current.lastOrNull() in listOf('。','！','？','!','?','.')) {
                     lastPublishedLength = current.length
-                    kotlinx.coroutines.runBlocking { onPartial(current) }
+                    onPartial(current)
                 }
             }
             while (true) {
