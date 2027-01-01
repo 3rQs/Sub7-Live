@@ -87,7 +87,7 @@ class AudioCaptureService : Service() {
 
         publishStatus("STARTING", "กำลังเริ่ม MediaProjection Service")
         if (data == null || resultCode != android.app.Activity.RESULT_OK) {
-            publishStatus("ERROR", "ไม่มีผลอนุญาต MediaProjection")
+            publishStatus("ERROR", "E_CAPTURE_PERMISSION_DENIED: ไม่มีผลอนุญาต MediaProjection จากหน้าระบบ")
             Log.e(TAG, "Missing MediaProjection permission result")
             stopSelf(startId)
             return START_NOT_STICKY
@@ -110,13 +110,13 @@ class AudioCaptureService : Service() {
                 showOverlay()
                 startAudioCapture()
             } else {
-                publishStatus("ERROR", "Android ไม่คืนค่า MediaProjection")
+                publishStatus("ERROR", "E_PROJECTION_UNAVAILABLE: Android ไม่คืนค่า MediaProjection")
                 Log.e(TAG, "MediaProjection was not created")
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf(startId)
             }
         } catch (error: Exception) {
-            publishStatus("ERROR", error.stackTraceToString())
+            publishStatus("ERROR", "E_PROJECTION_INIT_FAILED: " + (error.message ?: error.javaClass.simpleName) + "\n" + error.stackTraceToString())
             Log.e(TAG, "Failed to initialize MediaProjection or capture service", error)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
@@ -126,7 +126,7 @@ class AudioCaptureService : Service() {
 
     private fun showOverlay() {
         if (!Settings.canDrawOverlays(this)) {
-            publishStatus("ERROR", "ไม่ได้รับสิทธิ์แสดงหน้าต่างลอย (Overlay)")
+            publishStatus("ERROR", "E_OVERLAY_PERMISSION_DENIED: ต้องเปิดสิทธิ์แสดงทับแอปอื่น")
             Log.e(TAG, "Overlay permission is not granted")
             return
         }
@@ -153,7 +153,7 @@ class AudioCaptureService : Service() {
 
     private fun startAudioCapture() {
         val projection = mediaProjection ?: run {
-            publishStatus("ERROR", "ไม่มี MediaProjection สำหรับ AudioRecord")
+            publishStatus("ERROR", "E_CAPTURE_PROJECTION_NULL: ไม่มี MediaProjection สำหรับ AudioRecord")
             return
         }
         publishStatus("AUDIO_INIT", "กำลังเตรียม AudioPlaybackCapture และ AudioRecord")
@@ -213,7 +213,7 @@ class AudioCaptureService : Service() {
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBufferSize <= 0) {
-            publishStatus("ERROR", "AudioRecord buffer size ไม่ถูกต้อง: $minBufferSize")
+            publishStatus("ERROR", "E_AUDIO_BUFFER_INVALID: AudioRecord buffer size ไม่ถูกต้อง: $minBufferSize")
             Log.e(TAG, "Invalid AudioRecord buffer size: $minBufferSize")
             stopSelf()
             return
@@ -231,7 +231,7 @@ class AudioCaptureService : Service() {
         audioRecord = recorder
         recorder.startRecording()
         if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            publishStatus("ERROR", "AudioRecord ไม่เข้าสู่สถานะ RECORDING")
+            publishStatus("ERROR", "E_AUDIO_RECORD_START_FAILED: AudioRecord ไม่เข้าสู่สถานะ RECORDING")
             recorder.release()
             audioRecord = null
             stopSelf()
@@ -291,7 +291,7 @@ class AudioCaptureService : Service() {
                             lastMetricsAt = now
                         }
                     } else if (read < 0) {
-                        publishStatus("ERROR", "AudioRecord.read failed: $read")
+                        publishStatus("ERROR", "E_AUDIO_READ_FAILED: AudioRecord.read returned $read")
                         Log.e(TAG, "AudioRecord read failed: $read")
                         break
                     }
@@ -303,7 +303,7 @@ class AudioCaptureService : Service() {
                     }
                 }
             } catch (error: Exception) {
-                publishStatus("ERROR", "Audio capture: " + (error.message ?: error.javaClass.simpleName))
+                publishStatus("ERROR", "E_CAPTURE_LOOP_FAILED: " + (error.message ?: error.javaClass.simpleName))
                 Log.e(TAG, "Audio capture loop failed", error)
             } finally {
                 publishStatus(
