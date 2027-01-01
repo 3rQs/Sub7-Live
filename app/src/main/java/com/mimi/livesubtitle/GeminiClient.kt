@@ -177,7 +177,7 @@ object GeminiClient {
         throw lastFailure ?: IllegalStateException("$stage/$model REQUEST_FAILED: retries exhausted")
     }
 
-    private fun parseRetryDelayMs(body: String): Long {
+    internal fun parseRetryDelayMs(body: String): Long {
         val match = Regex(
             "retry in (?:(\\d+)h)?\\s*(?:(\\d+)m)?\\s*(?:(\\d+)s)?",
             RegexOption.IGNORE_CASE
