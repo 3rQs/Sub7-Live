@@ -5,9 +5,9 @@ import kotlin.math.sqrt
 
 internal class VoiceActivitySegmenter(
     private val sampleRate: Int,
-    private val silenceThresholdMs: Double = 240.0,
-    private val maxUtteranceMs: Double = 2600.0,
-    private val softLimitMs: Double = 1600.0,
+    @Volatile var silenceThresholdMs: Double = 240.0,
+    @Volatile var maxUtteranceMs: Double = 2600.0,
+    @Volatile var softLimitMs: Double = 1600.0,
     private val preRollMs: Double = 200.0
 ) {
     private val utterance = ByteArrayOutputStream()
@@ -22,6 +22,14 @@ internal class VoiceActivitySegmenter(
     private var previousInput = 0.0
     private var previousHighPass = 0.0
     private var previousLowPass = 0.0
+
+    fun updateThresholds(silenceMsValue: Double, maxMsValue: Double) {
+        val safeSilence = silenceMsValue.coerceIn(120.0, 600.0)
+        val safeMax = maxMsValue.coerceIn(1200.0, 5000.0)
+        silenceThresholdMs = safeSilence
+        maxUtteranceMs = safeMax
+        softLimitMs = (safeMax * 0.62).coerceIn(900.0, safeMax - 300.0)
+    }
 
     fun push(input: ByteArray, length: Int): List<ByteArray> {
         val byteCount = length.coerceIn(0, input.size) and -2
@@ -81,10 +89,11 @@ internal class VoiceActivitySegmenter(
             utterance.write(input, 0, byteCount)
         }
 
+        val currentSilenceLimit = silenceThresholdMs
         val effectiveSilenceMs = if (speechMs >= softLimitMs) {
-            minOf(silenceThresholdMs, 120.0)
+            minOf(currentSilenceLimit, 120.0)
         } else {
-            silenceThresholdMs
+            currentSilenceLimit
         }
 
         if (speaking && (silenceMs >= effectiveSilenceMs || speechMs + silenceMs >= maxUtteranceMs)) {

@@ -26,6 +26,10 @@ object SenseVoiceClient {
         .callTimeout(25, TimeUnit.SECONDS)
         .build()
 
+    fun cancelAll() {
+        client.dispatcher.cancelAll()
+    }
+
     suspend fun transcribe(
         endpoint: String,
         model: String,
@@ -87,7 +91,6 @@ object SenseVoiceClient {
             .replace(TAG_REGEX, " ")
             .replace(MULTI_SPACE_REGEX, " ")
             .trim()
-        // Ignore lone punctuation or tiny noise artifacts
         val meaningful = stripped.replace(Regex("[\\p{Punct}\\s。、！？…・]"), "")
         if (meaningful.isEmpty()) return ""
         return stripped

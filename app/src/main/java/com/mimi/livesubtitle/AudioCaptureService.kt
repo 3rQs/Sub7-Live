@@ -24,7 +24,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,12 +35,15 @@ class AudioCaptureService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
-    private var isRunning = false
+    @Volatile private var isRunning = false
     private var logFilePath: String? = null
     private var geminiApiKey: String? = null
     @Volatile private var asrEndpoint: String = SenseVoiceClient.DEFAULT_ENDPOINT
     @Volatile private var asrModel: String = SenseVoiceClient.DEFAULT_MODEL
     @Volatile private var asrApiKey: String = ""
+    @Volatile private var vadSilenceMs: Double = DEFAULT_VAD_SILENCE_MS
+    @Volatile private var vadMaxMs: Double = DEFAULT_VAD_MAX_MS
+    @Volatile private var activeSegmenter: VoiceActivitySegmenter? = null
     @Volatile private var translationPrompt: String = ""
 
     private val settingsStore by lazy { SettingsStore(this) }
@@ -52,38 +54,43 @@ class AudioCaptureService : Service() {
     private var audioChannel: Channel<ByteArray>? = null
     private var transcriptChannel: Channel<Pair<String, Long>>? = null
     private val contextBuffer = TranslationContextBuffer(capacity = 6)
-    private val deduplicator = object { private var last = ""; fun reset() { last = "" }; fun extractNewDelta(t: String): String { val c = t.trim(); if (c.isEmpty()) return ""; if (c == last) return ""; val d = if (last.isNotEmpty()) c.removePrefix(last).trim() else c; last = c; return d } }
+
+    // Self-contained deduplicator (no external object mismatch risk)
+    private var lastSourceTranscript = ""
 
     private val settingsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val updated = settingsStore.load()
             translationPrompt = updated.translationPrompt
-            loadAsrConfig()
+            loadRuntimeConfig()
             overlayController?.updateSettings(updated)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-        loadAsrConfig()
+        loadRuntimeConfig()
         ContextCompat.registerReceiver(
             this, settingsReceiver, IntentFilter(MainActivity.ACTION_SETTINGS_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
     }
 
-    private fun loadAsrConfig() {
+    private fun loadRuntimeConfig() {
         val prefs = getSharedPreferences("asr_config", MODE_PRIVATE)
         asrEndpoint = prefs.getString("endpoint", SenseVoiceClient.DEFAULT_ENDPOINT)
             .orEmpty().ifBlank { SenseVoiceClient.DEFAULT_ENDPOINT }
         asrModel = prefs.getString("model", SenseVoiceClient.DEFAULT_MODEL)
             .orEmpty().ifBlank { SenseVoiceClient.DEFAULT_MODEL }
         asrApiKey = prefs.getString("api_key", "").orEmpty()
+        vadSilenceMs = prefs.getInt("vad_silence_ms", DEFAULT_VAD_SILENCE_MS.toInt()).toDouble()
+        vadMaxMs = prefs.getInt("vad_max_ms", DEFAULT_VAD_MAX_MS.toInt()).toDouble()
+        activeSegmenter?.updateThresholds(vadSilenceMs, vadMaxMs)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == MainActivity.ACTION_SETTINGS_CHANGED) {
-            loadAsrConfig()
+            loadRuntimeConfig()
             overlayController?.updateSettings(settingsStore.load())
             return START_STICKY
         }
@@ -94,9 +101,9 @@ class AudioCaptureService : Service() {
         logFilePath = intent?.getStringExtra("log_file_path")
         geminiApiKey = intent?.getStringExtra("gemini_api_key")
         translationPrompt = intent?.getStringExtra("translation_prompt").orEmpty()
-        loadAsrConfig()
+        loadRuntimeConfig()
 
-        publishStatus("STARTING", "กำลังเริ่ม SenseVoice ASR + Gemini 3.5 Parallel")
+        publishStatus("STARTING", "กำลังเริ่ม SenseVoice + Gemini 3.5 (Zero-Backlog)")
         if (data == null || resultCode != android.app.Activity.RESULT_OK) {
             publishStatus("ERROR", "ไม่มีผลอนุญาต MediaProjection")
             stopSelf(startId)
@@ -146,8 +153,8 @@ class AudioCaptureService : Service() {
             onSettingsRequested = { },
             onRestartRequested = {
                 translatedTranscript = ""
+                lastSourceTranscript = ""
                 contextBuffer.clear()
-                deduplicator.reset()
                 overlayController?.updateTranscripts("", "", ++subtitleSequence)
             },
             onRestartAppRequested = { },
@@ -158,20 +165,36 @@ class AudioCaptureService : Service() {
         controller.updateStatusColor(Color.rgb(15, 159, 110))
     }
 
+    private fun extractNewDelta(text: String): String {
+        val clean = text.trim()
+        if (clean.isEmpty()) return ""
+        if (clean == lastSourceTranscript) return ""
+        val delta = if (lastSourceTranscript.isNotEmpty() && clean.startsWith(lastSourceTranscript)) {
+            clean.removePrefix(lastSourceTranscript).trim()
+        } else {
+            clean
+        }
+        lastSourceTranscript = clean
+        return delta
+    }
+
     private fun startAudioCapture() {
         val projection = mediaProjection ?: run {
             publishStatus("ERROR", "ไม่มี MediaProjection")
             return
         }
 
-        val pcmQueue = Channel<ByteArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        val textQueue = Channel<Pair<String, Long>>(capacity = 3, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        // Rule 1: CONFLATED audio queue -> always keeps ONLY the latest speech chunk (zero audio backlog!)
+        val pcmQueue = Channel<ByteArray>(capacity = Channel.CONFLATED)
+        // Rule 2: UNLIMITED text queue drained via Batch Coalescing -> merges pending sentences into 1 fast call!
+        val textQueue = Channel<Pair<String, Long>>(capacity = Channel.UNLIMITED)
         audioChannel = pcmQueue
         transcriptChannel = textQueue
 
-        // ── Stage 1 Coroutine: SenseVoice ASR (runs in parallel with Gemini) ───
+        // ── Stage 1 Coroutine: SenseVoice ASR ──────────────────────────────────
         serviceScope.launch {
             for (pcm in pcmQueue) {
+                if (!isRunning) break
                 val asrStart = SystemClock.elapsedRealtime()
                 val source = try {
                     SenseVoiceClient.transcribe(
@@ -182,24 +205,39 @@ class AudioCaptureService : Service() {
                         sampleRate = SAMPLE_RATE
                     )
                 } catch (error: Exception) {
+                    if (!isRunning) break
                     publishStatus("ASR_ERROR", "SenseVoice: ${error.message ?: error.javaClass.simpleName}")
                     Log.e(TAG, "SenseVoice ASR failed", error)
                     ""
                 }
+                if (!isRunning) break
                 val asrMs = SystemClock.elapsedRealtime() - asrStart
                 if (source.isBlank()) {
                     publishStatus("PIPELINE_SILENT", "ข้ามเสียงเงียบ/BGM (${asrMs}ms)")
                     continue
                 }
-                val delta = deduplicator.extractNewDelta(source)
+                val delta = extractNewDelta(source)
                 if (delta.isBlank()) continue
                 textQueue.trySend(delta to asrMs)
             }
         }
 
-        // ── Stage 2 Coroutine: Gemini 3.5 Flash-Lite Text SSE Streaming ────────
+        // ── Stage 2 Coroutine: Gemini 3.5 Flash-Lite with Batch Coalescing ─────
         serviceScope.launch {
-            for ((source, asrMs) in textQueue) {
+            while (isRunning) {
+                val first = textQueue.receiveCatching().getOrNull() ?: break
+                if (!isRunning) break
+
+                // Coalesce any extra transcripts that arrived while translating the previous turn
+                val batchTexts = mutableListOf(first.first)
+                var latestAsrMs = first.second
+                while (batchTexts.size < 4) {
+                    val extra = textQueue.tryReceive().getOrNull() ?: break
+                    batchTexts.add(extra.first)
+                    latestAsrMs = extra.second
+                }
+                val mergedSource = batchTexts.joinToString(" ")
+
                 if (GeminiClient.isTranslationCoolingDown()) {
                     val waitSeconds = GeminiClient.translationCooldownRemainingMs() / 1000L
                     publishStatus("PIPELINE_PAUSED_QUOTA", "พักโควต้าชั่วคราว เหลือ ${waitSeconds}s")
@@ -207,21 +245,22 @@ class AudioCaptureService : Service() {
                 }
 
                 val transStart = SystemClock.elapsedRealtime()
-                publishStatus("PIPELINE_STREAMING", "กำลังแปล: ${source.take(40)}")
+                publishStatus("PIPELINE_STREAMING", "กำลังแปล: ${mergedSource.take(40)}")
 
                 val translated = try {
                     GeminiClient.streamTranslateTextWithContext(
                         apiKey = geminiApiKey.orEmpty(),
-                        sourceText = source,
+                        sourceText = mergedSource,
                         contextPairs = contextBuffer.snapshot(),
                         sceneSummary = contextBuffer.sceneSummary(),
                         customPrompt = translationPrompt
                     ) { partial ->
-                        if (partial.isNotBlank()) {
+                        if (isRunning && partial.isNotBlank()) {
                             withContext(Dispatchers.Main) { previewSubtitle(partial) }
                         }
                     }
                 } catch (error: Exception) {
+                    if (!isRunning) break
                     val status = if (error is GeminiClient.TranslationQuotaException) {
                         "TRANSLATION_QUOTA_EXCEEDED"
                     } else {
@@ -232,12 +271,13 @@ class AudioCaptureService : Service() {
                     ""
                 }
 
-                val totalMs = asrMs + (SystemClock.elapsedRealtime() - transStart)
+                if (!isRunning) break
+                val totalMs = latestAsrMs + (SystemClock.elapsedRealtime() - transStart)
                 val clean = GeminiClient.sanitizeSubtitle(translated)
                 if (clean.isBlank()) continue
 
-                contextBuffer.addPair(source, clean)
-                publishStatus("PIPELINE_OVERLAY", "LIVE=${totalMs}ms (ASR=${asrMs}ms)")
+                contextBuffer.addPair(mergedSource, clean)
+                publishStatus("PIPELINE_OVERLAY", "LIVE=${totalMs}ms (ASR=${latestAsrMs}ms)")
                 withContext(Dispatchers.Main) { broadcastSubtitle(clean) }
                 appendLog(clean)
 
@@ -246,8 +286,9 @@ class AudioCaptureService : Service() {
                     val prevSummary = contextBuffer.sceneSummary()
                     val key = geminiApiKey.orEmpty()
                     serviceScope.launch {
+                        if (!isRunning) return@launch
                         val updatedSummary = GeminiClient.summarizeSceneContext(key, snapshot, prevSummary)
-                        if (updatedSummary.isNotBlank()) {
+                        if (isRunning && updatedSummary.isNotBlank()) {
                             contextBuffer.updateSceneSummary(updatedSummary)
                         }
                     }
@@ -298,29 +339,33 @@ class AudioCaptureService : Service() {
         captureThread = thread(name = "AudioCaptureThread", isDaemon = true) {
             val segmenter = VoiceActivitySegmenter(
                 sampleRate = SAMPLE_RATE,
-                silenceThresholdMs = 240.0,
-                maxUtteranceMs = 2600.0,
-                softLimitMs = 1600.0,
+                silenceThresholdMs = vadSilenceMs,
+                maxUtteranceMs = vadMaxMs,
+                softLimitMs = (vadMaxMs * 0.62).coerceIn(900.0, vadMaxMs - 300.0),
                 preRollMs = 200.0
             )
+            activeSegmenter = segmenter
             val buffer = ByteArray(maxOf(minBufferSize, 2048))
             try {
                 while (isRunning && !Thread.currentThread().isInterrupted) {
                     val read = recorder.read(buffer, 0, buffer.size)
-                    if (read > 0) {
+                    if (read > 0 && isRunning) {
                         segmenter.push(buffer, read).forEach { utterance ->
-                            publishStatus("VAD_SPEECH", "ส่งเสียงเข้า SenseVoice (${utterance.size} bytes)")
-                            pcmQueue.trySend(utterance)
+                            if (isRunning) {
+                                publishStatus("VAD_SPEECH", "ส่งเสียงเข้า SenseVoice (${utterance.size} bytes)")
+                                pcmQueue.trySend(utterance)
+                            }
                         }
                     } else if (read < 0) {
-                        publishStatus("ERROR", "AudioRecord.read returned $read")
+                        if (isRunning) publishStatus("ERROR", "AudioRecord.read returned $read")
                         break
                     }
                 }
-                segmenter.flush()?.let { pcmQueue.trySend(it) }
+                // Rule 3: Do NOT flush trailing audio on stop so nothing leaks after user taps Stop
             } catch (error: Exception) {
-                publishStatus("ERROR", error.message ?: error.javaClass.simpleName)
+                if (isRunning) publishStatus("ERROR", error.message ?: error.javaClass.simpleName)
             } finally {
+                activeSegmenter = null
                 runCatching { recorder.stop() }
                 recorder.release()
                 if (audioRecord === recorder) audioRecord = null
@@ -343,13 +388,14 @@ class AudioCaptureService : Service() {
     }
 
     private fun previewSubtitle(partial: String) {
-        if (partial.isBlank()) return
+        if (!isRunning || partial.isBlank()) return
         val previewOutput = joinWithSingleSpace(translatedTranscript, partial)
         subtitleSequence += 1
         overlayController?.updateTranscripts("", previewOutput, subtitleSequence)
     }
 
     private fun broadcastSubtitle(translated: String) {
+        if (!isRunning) return
         sendBroadcast(Intent(MainActivity.ACTION_NEW_SUBTITLE).apply {
             setPackage(packageName)
             putExtra("subtitle_text", translated)
@@ -389,21 +435,24 @@ class AudioCaptureService : Service() {
     }
 
     override fun onDestroy() {
-        publishStatus("STOPPED", "หยุดการทำงานแล้ว")
+        // Rule 3: Instant Stop -> flip flag, cancel all in-flight HTTP immediately, close channels
         isRunning = false
+        SenseVoiceClient.cancelAll()
+        GeminiClient.cancelAll()
         audioChannel?.close()
         transcriptChannel?.close()
         audioChannel = null
         transcriptChannel = null
         runCatching { audioRecord?.stop() }
         captureThread?.interrupt()
-        runCatching { captureThread?.join(500) }
+        runCatching { captureThread?.join(300) }
         serviceScope.cancel()
         mediaProjection?.stop()
         mediaProjection = null
         overlayController?.hide()
         overlayController = null
         runCatching { unregisterReceiver(settingsReceiver) }
+        publishStatus("STOPPED", "หยุดการทำงานทันทีแล้ว")
         super.onDestroy()
     }
 
@@ -413,5 +462,7 @@ class AudioCaptureService : Service() {
         private const val TAG = "Sub7Live"
         private const val NOTIFICATION_ID = 0x13cf4ed
         private const val SAMPLE_RATE = 16000
+        const val DEFAULT_VAD_SILENCE_MS = 240.0
+        const val DEFAULT_VAD_MAX_MS = 2600.0
     }
 }

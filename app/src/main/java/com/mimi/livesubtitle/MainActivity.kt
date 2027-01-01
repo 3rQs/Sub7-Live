@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 ACTION_NEW_SUBTITLE -> {
+                    if (!isCapturing) return
                     val text = intent.getStringExtra("subtitle_text")?.trim().orEmpty()
                     if (text.isEmpty()) return
                     val existing = subtitleText.text?.toString().orEmpty()
@@ -63,6 +64,7 @@ class MainActivity : AppCompatActivity() {
                 ACTION_RUNTIME_STATUS -> {
                     val state = intent.getStringExtra("status") ?: "UNKNOWN"
                     val detail = intent.getStringExtra("detail").orEmpty()
+                    if (!isCapturing && state != "STOPPED" && state != "ERROR") return
                     updateTelemetry(state, detail)
                 }
             }
@@ -134,7 +136,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         })
         titleCol.addView(TextView(this).apply {
-            text = "SenseVoice ASR • Gemini 3.5 Parallel"
+            text = "SenseVoice ASR • Gemini 3.5 Zero-Backlog"
             textSize = 12f
             setTextColor(COLOR_ACCENT_LIGHT)
         })
@@ -168,7 +170,7 @@ class MainActivity : AppCompatActivity() {
         heroCard.addView(startButton, matchWidth())
 
         statusSubText = TextView(this).apply {
-            text = "ถอดเสียงไวด้วย SenseVoice แล้วสตรีมแปลไทยขนานด้วย Gemini 3.5"
+            text = "ระบบรวบประโยคอัตโนมัติไม่สะสมคิว และหยุดทำงานทันทีเมื่อกดหยุด"
             textSize = 12f
             setTextColor(COLOR_TEXT_MUTED)
             gravity = Gravity.CENTER
@@ -229,7 +231,46 @@ class MainActivity : AppCompatActivity() {
         feedCard.addView(subtitleText, matchWidth())
         root.addView(feedCard, cardMargin())
 
-        // SenseVoice ASR Config Card (Pre-filled)
+        // Live VAD Speed Tuning Card (No rebuild needed!)
+        val vadCard = cardContainer()
+        vadCard.addView(cardTitle("จูนความไวตัดเสียงพูด (ปรับได้ทันที)"))
+        vadCard.addView(TextView(this).apply {
+            text = "ปรับได้สดๆ ขณะเปิดซับ ไม่ต้องแก้โค้ดหรือบิลด์แอปใหม่"
+            textSize = 12f
+            setTextColor(COLOR_TEXT_MUTED)
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val vadPresetsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        vadPresetsRow.addView(presetChip("ไวมาก") {
+            saveVadConfig(180, 1800)
+            buildMainScreen()
+        }, weightedParam(marginEndDp = 6))
+        vadPresetsRow.addView(presetChip("สมดุล") {
+            saveVadConfig(240, 2600)
+            buildMainScreen()
+        }, weightedParam(marginStartDp = 3, marginEndDp = 3))
+        vadPresetsRow.addView(presetChip("เต็มประโยค") {
+            saveVadConfig(360, 3500)
+            buildMainScreen()
+        }, weightedParam(marginStartDp = 6))
+        vadCard.addView(vadPresetsRow, matchWidth())
+
+        val currentVadSilence = asrPrefs.getInt("vad_silence_ms", AudioCaptureService.DEFAULT_VAD_SILENCE_MS.toInt())
+        val currentVadMax = asrPrefs.getInt("vad_max_ms", AudioCaptureService.DEFAULT_VAD_MAX_MS.toInt())
+
+        addSlider(vadCard, "ระยะเงียบก่อนตัดประโยค", 140, 500, currentVadSilence, { "$it ms" }) { value ->
+            saveVadConfig(value, asrPrefs.getInt("vad_max_ms", AudioCaptureService.DEFAULT_VAD_MAX_MS.toInt()))
+        }
+        addSlider(vadCard, "ความยาวสูงสุดต่อท่อน", 1400, 4200, currentVadMax, { "${String.format("%.1f", it / 1000.0)} วิ" }) { value ->
+            saveVadConfig(asrPrefs.getInt("vad_silence_ms", AudioCaptureService.DEFAULT_VAD_SILENCE_MS.toInt()), value)
+        }
+        root.addView(vadCard, cardMargin())
+
+        // SenseVoice ASR Config Card
         val asrCard = cardContainer()
         asrCard.addView(cardTitle("ASR Endpoint (SenseVoice)"))
         val endpointInput = EditText(this).apply {
@@ -404,6 +445,14 @@ class MainActivity : AppCompatActivity() {
         restoreLastTelemetry()
     }
 
+    private fun saveVadConfig(silenceMs: Int, maxMs: Int) {
+        asrPrefs.edit()
+            .putInt("vad_silence_ms", silenceMs.coerceIn(140, 500))
+            .putInt("vad_max_ms", maxMs.coerceIn(1400, 4200))
+            .apply()
+        sendBroadcast(Intent(ACTION_SETTINGS_CHANGED).setPackage(packageName))
+    }
+
     private fun updateTelemetry(state: String, detail: String) {
         val latencyMatch = Regex("LIVE=(\\d+)ms").find(detail)?.groupValues?.get(1)
             ?: Regex("(\\d+)ms").find(detail)?.groupValues?.get(1)
@@ -417,7 +466,7 @@ class MainActivity : AppCompatActivity() {
                 setIdleButton()
                 setStatusPill("● หยุดแล้ว", COLOR_TEXT_MUTED, COLOR_SURFACE_ALT, COLOR_BORDER)
                 metricStateValue.text = "หยุดแล้ว"
-                statusSubText.text = "หยุดการจับเสียงเรียบร้อย"
+                statusSubText.text = "หยุดการทำงานทันทีเรียบร้อย"
             }
             state == "ERROR" || state.endsWith("_ERROR") || state == "TRANSLATION_QUOTA_EXCEEDED" -> {
                 if (state == "ERROR") {
@@ -549,7 +598,7 @@ class MainActivity : AppCompatActivity() {
         background = roundedDrawable(COLOR_SURFACE_ALT, dp(10), COLOR_BORDER)
         setOnClickListener {
             onClick()
-            Toast.makeText(this@MainActivity, "ใช้ธีม $label แล้ว", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this@MainActivity, "ใช้ค่า $label แล้ว", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -709,12 +758,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopCapture() {
-        stopService(Intent(this, AudioCaptureService::class.java))
         isCapturing = false
+        stopService(Intent(this, AudioCaptureService::class.java))
         setIdleButton()
         setStatusPill("● หยุดแล้ว", COLOR_TEXT_MUTED, COLOR_SURFACE_ALT, COLOR_BORDER)
         metricStateValue.text = "หยุดแล้ว"
-        statusSubText.text = "ถอดเสียงไวด้วย SenseVoice แล้วสตรีมแปลไทยขนานด้วย Gemini 3.5"
+        statusSubText.text = "หยุดการทำงานทันทีเรียบร้อย"
     }
 
     private fun getLogFilePath(): String {

@@ -32,6 +32,10 @@ object GeminiClient {
     class TranslationQuotaException(val retryAfterMs: Long, detail: String) :
         IllegalStateException(detail)
 
+    fun cancelAll() {
+        client.dispatcher.cancelAll()
+    }
+
     fun isTranslationCoolingDown(): Boolean =
         System.currentTimeMillis() < translationCooldownUntilMs
 
@@ -55,9 +59,6 @@ object GeminiClient {
         return text
     }
 
-    /**
-     * Ultra-fast Text-only SSE streaming translation using SenseVoice transcript + paired context.
-     */
     suspend fun streamTranslateTextWithContext(
         apiKey: String,
         sourceText: String,
