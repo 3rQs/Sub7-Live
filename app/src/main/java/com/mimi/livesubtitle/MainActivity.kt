@@ -140,6 +140,7 @@ class MainActivity : AppCompatActivity() {
             setTextIsSelectable(true)
         }
         root.addView(runtimeLog, matchWidth())
+        restoreRuntimeDiagnostics()
 
         root.addView(sectionTitle("Google Gemini API Key"))
         val apiKeyInput = EditText(this).apply {
@@ -218,6 +219,17 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.rgb(24, 27, 34))
         }
         root.addView(subtitleText, matchWidth())
+    }
+
+    private fun restoreRuntimeDiagnostics() {
+        val prefs = getSharedPreferences("runtime_diagnostics", MODE_PRIVATE)
+        val state = prefs.getString("last_status", null)
+        val detail = prefs.getString("last_detail", "").orEmpty()
+        val history = prefs.getString("history", "").orEmpty()
+        if (!state.isNullOrBlank()) {
+            statusText.text = "สถานะ: $state" + if (detail.isBlank()) "" else "\n$detail"
+        }
+        runtimeLog.text = history.ifBlank { "ยังไม่มี Event จาก Service" }
     }
 
     private fun rebuildSettingsScreen() {
