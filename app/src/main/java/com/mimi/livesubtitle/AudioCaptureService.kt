@@ -185,7 +185,7 @@ class AudioCaptureService : Service() {
         }
 
         // Rule 1: CONFLATED audio queue -> always keeps ONLY the latest speech chunk (zero audio backlog!)
-        val pcmQueue = Channel<ByteArray>(capacity = Channel.CONFLATED)
+        isRunning = true; val pcmQueue = Channel<ByteArray>(capacity = Channel.CONFLATED)
         // Rule 2: UNLIMITED text queue drained via Batch Coalescing -> merges pending sentences into 1 fast call!
         val textQueue = Channel<Pair<String, Long>>(capacity = Channel.UNLIMITED)
         audioChannel = pcmQueue
