@@ -90,6 +90,113 @@ object GeminiClient {
         postInteraction(apiKey, payload, "DIRECT_AUDIO_TRANSLATION", "gemini-3.8-flash")
     }
 
+    suspend fun streamTranslateText(
+        apiKey: String,
+        transcript: String,
+        context: List<String>,
+        customPrompt: String = "",
+        onPartial: suspend (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
+        require(transcript.isNotBlank()) { "Transcript is empty" }
+        val remaining = translationCooldownRemainingMs()
+        if (remaining > 0L) throw TranslationQuotaException(
+            remaining, "TRANSLATION_QUOTA_COOLDOWN: รออีก ${remaining / 1000}s ก่อนลองใหม่"
+        )
+        val recent = context.takeLast(3).joinToString("\n")
+        val prompt = buildString {
+            append("Detect the source language automatically and translate into natural, accurate Thai. ")
+            append("Preserve meaning, names, emotion, speaker intent and terminology. Do not repeat previous lines. ")
+            if (customPrompt.isNotBlank()) append("Additional instructions: ").append(customPrompt.take(4000)).append(" ")
+            append("\nPrevious Thai context:\n").append(if (recent.isBlank()) "(none)" else recent)
+            append("\n\nSource transcript:\n").append(transcript)
+            append("\n\nReturn only the Thai translation.")
+        }
+        val payload = JSONObject()
+            .put("model", TRANSLATION_MODELS.first())
+            .put("input", JSONArray().put(JSONObject().put("type", "text").put("text", prompt)))
+            .put("generation_config", JSONObject().put("temperature", 0.2))
+            .put("stream", true)
+        val request = Request.Builder()
+            .url(INTERACTIONS_URL)
+            .header("x-goog-api-key", apiKey)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .header("Api-Revision", "2026-05-20")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                val body = response.body?.string().orEmpty()
+                if (response.code == 429) {
+                    val delayMs = parseRetryDelayMs(body).coerceAtLeast(5 * 60 * 1000L)
+                    translationCooldownUntilMs = System.currentTimeMillis() + delayMs
+                    translationCooldownDetail = body.take(300)
+                    throw TranslationQuotaException(delayMs, "STREAM_TRANSLATION_HTTP_429: ${body.take(300)}")
+                }
+                throw HttpStatusException(response.code, "STREAM_TRANSLATION: ${body.take(500)}")
+            }
+            val reader = response.body?.charStream()?.buffered()
+                ?: throw IOException("Streaming response body is empty")
+            val output = StringBuilder()
+            var pendingData = StringBuilder()
+            var lastPublishedLength = 0
+            fun consumeEvent(raw: String) {
+                if (raw.isBlank()) return
+                val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
+                val eventType = json.optString("event_type")
+                if (eventType == "error") {
+                    val err = json.optJSONObject("error")
+                    throw IllegalStateException("STREAM_API_ERROR: ${err?.optString("message") ?: raw.take(300)}")
+                }
+                val delta = json.optJSONObject("delta") ?: return
+                val piece = extractDeltaText(delta)
+                if (piece.isBlank()) return
+                output.append(piece)
+                val current = output.toString()
+                if (current.length - lastPublishedLength >= 8 || current.lastOrNull() in listOf('。','！','？','!','?','.')) {
+                    lastPublishedLength = current.length
+                    kotlinx.coroutines.runBlocking { onPartial(current) }
+                }
+            }
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) {
+                    consumeEvent(pendingData.toString())
+                    pendingData = StringBuilder()
+                } else if (line.startsWith("data:")) {
+                    if (pendingData.isNotEmpty()) pendingData.append('\n')
+                    pendingData.append(line.substringAfter("data:").trimStart())
+                }
+            }
+            consumeEvent(pendingData.toString())
+            val finalText = output.toString().trim()
+            if (finalText.isBlank()) throw IllegalStateException("STREAM_TRANSLATION_EMPTY: ไม่ได้รับ text delta จาก API")
+            onPartial(finalText)
+            finalText
+        }
+    }
+
+    private fun extractDeltaText(value: Any?): String {
+        val found = StringBuilder()
+        fun visit(node: Any?) {
+            when (node) {
+                is JSONObject -> {
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val child = node.opt(key)
+                        if (key == "text" && child is String) found.append(child)
+                        else visit(child)
+                    }
+                }
+                is JSONArray -> for (i in 0 until node.length()) visit(node.opt(i))
+            }
+        }
+        visit(value)
+        return found.toString()
+    }
+
     suspend fun translateText(
         apiKey: String,
         transcript: String,

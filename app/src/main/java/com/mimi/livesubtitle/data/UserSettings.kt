@@ -4,7 +4,7 @@ import android.graphics.Color
 
 enum class TranslationProvider { GEMINI }
 
-enum class PipelineMode { FAST, BALANCED, ACCURATE }
+enum class PipelineMode { FAST, BALANCED, ACCURATE, STREAMING }
 
 data class UserSettings(
     val fontSizeSp: Float = 20f,

@@ -30,6 +30,7 @@ import androidx.core.content.ContextCompat
 import com.mimi.livesubtitle.data.SettingsStore
 import com.mimi.livesubtitle.data.GeminiKeyStore
 import com.mimi.livesubtitle.data.UserSettings
+import com.mimi.livesubtitle.data.PipelineMode
 
 class MainActivity : AppCompatActivity() {
     private lateinit var projectionManager: MediaProjectionManager
@@ -216,6 +217,41 @@ class MainActivity : AppCompatActivity() {
         root.addView(TextView(this).apply {
             text = "ตรวจจับภาษาต้นทางอัตโนมัติ และแสดงคำแปลภาษาไทยเท่านั้น"
             textSize = 12f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, dp(4), 0, dp(8))
+        })
+
+        root.addView(sectionTitle("โหมดประมวลผลเสียง (Cloud เท่านั้น)"))
+        val selectedMode = s.pipelineMode
+        val modeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val modeOptions = listOf(
+            PipelineMode.FAST to "Fast — ส่งเสียงให้ Gemini แปลไทยในคำขอเดียว (ทดลอง)",
+            PipelineMode.STREAMING to "Streaming — ASR ก่อน แล้วรับคำแปลทีละส่วนผ่าน SSE",
+            PipelineMode.BALANCED to "Balanced — ASR แล้วแปลไทยแบบคำขอปกติ",
+            PipelineMode.ACCURATE to "Accurate — แบ่งเสียงยาวขึ้น แล้ว ASR + แปลแยกขั้น"
+        )
+        val modeIds = mutableMapOf<Int, PipelineMode>()
+        modeOptions.forEach { (mode, label) ->
+            val option = RadioButton(this).apply {
+                id = View.generateViewId()
+                text = label
+                setTextColor(Color.WHITE)
+                textSize = 13f
+                isChecked = mode == selectedMode
+            }
+            modeIds[option.id] = mode
+            modeGroup.addView(option)
+        }
+        modeGroup.setOnCheckedChangeListener { group, checkedId ->
+            modeIds[checkedId]?.let { mode ->
+                saveSettings { it.copy(pipelineMode = mode) }
+                Toast.makeText(this, "บันทึกโหมดแล้ว — มีผลเมื่อเริ่มจับเสียงครั้งถัดไป", Toast.LENGTH_SHORT).show()
+            }
+        }
+        root.addView(modeGroup, matchWidth())
+        root.addView(TextView(this).apply {
+            text = "Streaming เป็นการสตรีมเฉพาะผลแปลข้อความหลัง ASR ไม่ใช่การสตรีมเสียงสด และยังต้องทดสอบกับ API Key บนอุปกรณ์จริง"
+            textSize = 11f
             setTextColor(Color.LTGRAY)
             setPadding(0, dp(4), 0, dp(8))
         })

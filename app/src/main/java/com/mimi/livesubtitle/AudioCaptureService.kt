@@ -219,6 +219,32 @@ class AudioCaptureService : Service() {
                 lastAcceptedTranscript = transcript.takeLast(240)
                 publishStatus("PIPELINE_CONTEXT", "ASR_OK: ${lastAsrLatencyMs}ms | ${transcript.length} ตัวอักษร | เตรียม context 3 turns")
 
+                if (pipelineMode == com.mimi.livesubtitle.data.PipelineMode.STREAMING) {
+                    val streamStartedAt = SystemClock.elapsedRealtime()
+                    publishStatus("PIPELINE_STREAMING", "STREAM_TRANSLATION_RUNNING: ASR เสร็จแล้ว กำลังรับคำแปลแบบข้อความไหล")
+                    val streamed = try {
+                        GeminiClient.streamTranslateText(
+                            geminiApiKey.orEmpty(), transcript, contextBuffer.snapshot(), translationPrompt
+                        ) { partial ->
+                            withContext(Dispatchers.Main) { previewSubtitle(transcript, partial) }
+                        }.trim()
+                    } catch (error: Exception) {
+                        publishStatus("STREAM_TRANSLATION_ERROR", "STREAM_TRANSLATION_FAILED: ${error.message ?: error.javaClass.simpleName}")
+                        Log.e(TAG, "Streaming Thai translation failed", error)
+                        ""
+                    }
+                    lastTranslationLatencyMs = SystemClock.elapsedRealtime() - streamStartedAt
+                    if (streamed.isNotBlank()) {
+                        val clean = streamed.removePrefix("Thai:").removePrefix("ไทย:").trim()
+                        if (clean.isNotBlank()) {
+                            contextBuffer.add(clean)
+                            publishStatus("PIPELINE_OVERLAY", "STREAM_TRANSLATION_OK: ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms")
+                            withContext(Dispatchers.Main) { broadcastSubtitle(transcript, clean) }
+                            appendLog(clean)
+                        }
+                    }
+                    continue
+                }
                 publishStatus("PIPELINE_TRANSLATION", "TRANSLATION_RUNNING: ส่งข้อความไป Gemini 3.8 Flash")
                 val translationStartedAt = SystemClock.elapsedRealtime()
                 val translated = try {
@@ -285,7 +311,7 @@ class AudioCaptureService : Service() {
         val vadSilenceMs = when (pipelineMode) {
             com.mimi.livesubtitle.data.PipelineMode.FAST -> 320.0
             com.mimi.livesubtitle.data.PipelineMode.ACCURATE -> 560.0
-            com.mimi.livesubtitle.data.PipelineMode.BALANCED -> 420.0
+            com.mimi.livesubtitle.data.PipelineMode.BALANCED, com.mimi.livesubtitle.data.PipelineMode.STREAMING -> 420.0
         }
         val vadMaxMs = if (pipelineMode == com.mimi.livesubtitle.data.PipelineMode.ACCURATE) 8500.0 else 6500.0
         captureThread = thread(name = "AudioCaptureThread", isDaemon = true) {
@@ -386,6 +412,14 @@ class AudioCaptureService : Service() {
             putExtra("detail", safeDetail)
         }
         sendBroadcast(intent)
+    }
+
+    private fun previewSubtitle(source: String, partial: String) {
+        if (partial.isBlank()) return
+        val previewSource = joinSubtitleText(sourceTranscript, source)
+        val previewOutput = joinSubtitleText(translatedTranscript, partial)
+        subtitleSequence += 1
+        overlayController?.updateTranscripts(previewSource, previewOutput, subtitleSequence)
     }
 
     private fun broadcastSubtitle(source: String, translated: String) {
