@@ -132,6 +132,7 @@ class SubtitleOverlayController(
     private var sameLanguageMode: Boolean = false
     private var inputText: String = ""
     private var outputText: String = ""
+    private var lastSubtitleSequence: Long = Long.MIN_VALUE
 
     /** Last known layout line counts — scroll only when a new line is completed. */
     private var lastInputLineCount = 0
@@ -343,7 +344,11 @@ class SubtitleOverlayController(
         // Keep Thai subtitle box clean; do not overwrite with raw interim ASR text.
     }
 
-    fun updateTranscripts(input: String?, output: String?) {
+    fun updateTranscripts(input: String?, output: String?, sequence: Long? = null) {
+        if (sequence != null) {
+            if (sequence <= lastSubtitleSequence) return
+            lastSubtitleSequence = sequence
+        }
         syncOrientationBounds()
         if (minimizedToBubble) return
         outputView?.apply {
