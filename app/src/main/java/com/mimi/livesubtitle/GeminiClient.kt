@@ -9,14 +9,11 @@ import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
-import org.json.JSONArray
-import org.json.JSONException
-import org.json.JSONObject
 
 /**
  * คลาสส่วนกลางสำหรับเรียก Google Gemini API
  * อ่าน API Key จาก EncryptedSharedPreferences (SecureApiKeyStore)
- * ใช้ OkHttp สำหรับเครือข่าย และ org.json สำหรับ parse response
+ * ใช้ OkHttp สำหรับเครือข่าย และ GeminiResponseParser สำหรับ parse response
  */
 object GeminiClient {
 
@@ -29,6 +26,8 @@ object GeminiClient {
         .readTimeout(20_000, java.util.concurrent.TimeUnit.MILLISECONDS)
         .writeTimeout(10_000, java.util.concurrent.TimeUnit.MILLISECONDS)
         .build()
+
+    private val parser = GeminiResponseParser()
 
     /**
      * ส่งเสียง PCM ไป Gemini (แบบ blocking) เหมาะสำหรับเรียกจาก Thread ธรรมดา
@@ -60,7 +59,7 @@ object GeminiClient {
             val response = client.newCall(request).execute()
             if (response.isSuccessful) {
                 val body = response.body?.string() ?: return null
-                extractText(body)
+                parser.parse(body)
             } else {
                 Log.e("Sub7Live", "Gemini error: ${response.code} ${response.message}")
                 null
@@ -89,29 +88,5 @@ object GeminiClient {
           }]
         }
         """.trimIndent()
-    }
-
-    /**
-     * แยกข้อความจาก response ของ Gemini ใช้ org.json แทน string indexing แบบหยาบ
-     */
-    private fun extractText(response: String): String? {
-        return try {
-            val json = JSONObject(response)
-            val candidates = json.getJSONArray("candidates")
-            if (candidates.length() == 0) return null
-            val first = candidates.getJSONObject(0)
-            val content = first.getJSONObject("content")
-            val parts = content.getJSONArray("parts")
-            for (i in 0 until parts.length()) {
-                val part = parts.getJSONObject(i)
-                if (part.has("text")) {
-                    return part.getString("text")
-                }
-            }
-            null
-        } catch (e: JSONException) {
-            Log.e("Sub7Live", "Failed to parse Gemini response", e)
-            null
-        }
     }
 }
