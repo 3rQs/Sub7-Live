@@ -67,7 +67,8 @@ object GeminiClient {
     suspend fun translateText(
         apiKey: String,
         transcript: String,
-        context: List<String>
+        context: List<String>,
+        customPrompt: String = ""
     ): String = withContext(Dispatchers.IO) {
         require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
         require(transcript.isNotBlank()) { "Transcript is empty" }
@@ -85,6 +86,11 @@ object GeminiClient {
             append("Detect the source language automatically; Japanese and Chinese are common priority languages, but support any language. Translate into natural, accurate Thai. ")
             append("Preserve meaning, emotion, speaker intent, names, domain terminology, pronouns, honorifics, and relationships. ")
             append("Do not add details or omit spoken meaning. ")
+            if (customPrompt.isNotBlank()) {
+                append("Additional user translation instructions (follow unless they conflict with accuracy): ")
+                append(customPrompt.take(4000))
+                append(" ")
+            }
             append("Use the preceding Thai lines only as context for consistency; do not repeat them. ")
             append("\nPrevious Thai context:\n")
             append(if (recent.isBlank()) "(none)" else recent)

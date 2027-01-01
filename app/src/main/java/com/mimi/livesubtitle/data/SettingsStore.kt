@@ -18,6 +18,7 @@ class SettingsStore(context: Context) {
         overlayAutoHideMs = prefs.getLong("overlayAutoHideMs", 5_000L),
         overlayTextColor = prefs.getInt("overlayTextColor", android.graphics.Color.WHITE),
         overlayBackgroundColor = prefs.getInt("overlayBackgroundColor", android.graphics.Color.rgb(12, 16, 24)),
+        translationPrompt = prefs.getString("translationPrompt", "").orEmpty(),
     )
 
     @Synchronized
@@ -36,6 +37,7 @@ class SettingsStore(context: Context) {
             .putLong("overlayAutoHideMs", value.overlayAutoHideMs)
             .putInt("overlayTextColor", value.overlayTextColor)
             .putInt("overlayBackgroundColor", value.overlayBackgroundColor)
+            .putString("translationPrompt", value.translationPrompt.take(4000))
             .apply()
         return value
     }

@@ -45,6 +45,7 @@ class AudioCaptureService : Service() {
     private var isRunning = false
     private var logFilePath: String? = null
     private var geminiApiKey: String? = null
+    @Volatile private var translationPrompt: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private val settingsStore by lazy { SettingsStore(this) }
     private var overlayController: SubtitleOverlayController? = null
@@ -61,7 +62,9 @@ class AudioCaptureService : Service() {
 
     private val settingsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            overlayController?.updateSettings(settingsStore.load())
+            val updated = settingsStore.load()
+            translationPrompt = updated.translationPrompt
+            overlayController?.updateSettings(updated)
         }
     }
 
@@ -84,6 +87,7 @@ class AudioCaptureService : Service() {
         val data = intent?.getParcelableExtra<Intent>("media_projection_data")
         logFilePath = intent?.getStringExtra("log_file_path")
         geminiApiKey = intent?.getStringExtra("gemini_api_key")
+        translationPrompt = intent?.getStringExtra("translation_prompt").orEmpty()
 
         publishStatus("STARTING", "กำลังเริ่ม MediaProjection Service")
         if (data == null || resultCode != android.app.Activity.RESULT_OK) {
@@ -193,7 +197,7 @@ class AudioCaptureService : Service() {
                 val translationStartedAt = SystemClock.elapsedRealtime()
                 val translated = try {
                     GeminiClient.translateText(
-                        geminiApiKey.orEmpty(), transcript, contextBuffer.snapshot()
+                        geminiApiKey.orEmpty(), transcript, contextBuffer.snapshot(), translationPrompt
                     ).trim()
                 } catch (error: Exception) {
                     val status = if (error is GeminiClient.TranslationQuotaException) {
@@ -361,11 +365,20 @@ class AudioCaptureService : Service() {
         // Keep each completed utterance visually separated. The overlay's
         // ScrollView then advances to the newest wrapped line without merging
         // consecutive translated sentences into one paragraph.
-        sourceTranscript = (sourceTranscript + source.trim() + "\n\n").takeLast(12000)
-        translatedTranscript = (translatedTranscript + translated.trim() + "\n\n").takeLast(12000)
+        sourceTranscript = joinSubtitleText(sourceTranscript, source)
+        translatedTranscript = joinSubtitleText(translatedTranscript, translated)
         subtitleSequence += 1
         publishStatus("PIPELINE_OVERLAY", "OVERLAY_UPDATED: seq=$subtitleSequence | RMS=${lastAudioRms.toInt()} | ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms")
         overlayController?.updateTranscripts(sourceTranscript, translatedTranscript, subtitleSequence)
+    }
+
+    private fun joinSubtitleText(existing: String, next: String): String {
+        val left = existing.trimEnd()
+        val right = next.trim()
+        if (right.isBlank()) return existing
+        if (left.isBlank()) return right
+        val separator = if (left.lastOrNull()?.isWhitespace() == true) "" else " "
+        return (left + separator + right).takeLast(12000)
     }
 
     private fun appendLog(text: String) {

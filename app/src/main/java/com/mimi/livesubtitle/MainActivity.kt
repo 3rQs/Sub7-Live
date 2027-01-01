@@ -44,7 +44,7 @@ class MainActivity : AppCompatActivity() {
             when (intent.action) {
                 ACTION_NEW_SUBTITLE -> {
                     val text = intent.getStringExtra("subtitle_text") ?: return
-                    subtitleText.append(text + "\n")
+                    subtitleText.append(if (subtitleText.text.isNullOrBlank()) text else " $text")
                 }
                 ACTION_RUNTIME_STATUS -> {
                     val state = intent.getStringExtra("status") ?: "UNKNOWN"
@@ -183,6 +183,33 @@ class MainActivity : AppCompatActivity() {
         }) { value ->
             saveSettings { current -> current.copy(overlayAutoHideMs = value.toLong()) }
         }
+        root.addView(TextView(this).apply {
+            text = "Prompt สำหรับกำหนดแนวทางการแปล (ไม่บังคับ)"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(12), 0, dp(4))
+        })
+        val promptInput = EditText(this).apply {
+            hint = "เช่น แปลไทยให้เป็นธรรมชาติ ใช้ภาษาพูด คงชื่อเฉพาะ และรักษาอารมณ์ของผู้พูด"
+            setText(s.translationPrompt)
+            minLines = 3
+            maxLines = 8
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.LTGRAY)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(Color.rgb(24, 27, 34))
+        }
+        root.addView(promptInput, matchWidth())
+        root.addView(Button(this).apply {
+            text = "บันทึก Prompt"
+            setOnClickListener {
+                val value = promptInput.text?.toString().orEmpty().trim().take(4000)
+                saveSettings { it.copy(translationPrompt = value) }
+                Toast.makeText(this@MainActivity, "บันทึก Prompt แล้ว", Toast.LENGTH_SHORT).show()
+            }
+        }, matchWidth())
         root.addView(TextView(this).apply {
             text = "ตรวจจับภาษาต้นทางอัตโนมัติ และแสดงคำแปลภาษาไทยเท่านั้น"
             textSize = 12f
@@ -372,6 +399,7 @@ class MainActivity : AppCompatActivity() {
             putExtra("result_code", RESULT_OK)
             putExtra("log_file_path", getLogFilePath())
             putExtra("gemini_api_key", apiKey)
+            putExtra("translation_prompt", settingsStore.load().translationPrompt)
         }
         try {
             ContextCompat.startForegroundService(this, serviceIntent)

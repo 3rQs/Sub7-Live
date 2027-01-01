@@ -19,4 +19,5 @@ data class UserSettings(
     val overlayBackgroundColor: Int = Color.rgb(12, 16, 24),
     val translationProvider: TranslationProvider = TranslationProvider.GEMINI,
     val geminiFlashTestMode: Boolean = true,
+    val translationPrompt: String = "",
 )
