@@ -61,11 +61,11 @@ object GeminiClient {
         require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
         require(transcript.isNotBlank()) { "Transcript is empty" }
 
-        val recent = context.takeLast(4).joinToString("\n")
+        val recent = context.takeLast(3).joinToString("\n")
         val prompt = buildString {
             append("Detect the source language automatically; Japanese and Chinese are common priority languages, but support any language. Translate into natural, accurate Thai. ")
             append("Preserve meaning, emotion, speaker intent, names, domain terminology, pronouns, honorifics, and relationships. ")
-            append("and relationships. Do not add details or omit spoken meaning. ")
+            append("Do not add details or omit spoken meaning. ")
             append("Use the preceding Thai lines only as context for consistency; do not repeat them. ")
             append("\nPrevious Thai context:\n")
             append(if (recent.isBlank()) "(none)" else recent)
