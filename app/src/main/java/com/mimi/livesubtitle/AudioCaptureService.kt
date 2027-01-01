@@ -48,6 +48,12 @@ class AudioCaptureService : Service() {
     private val settingsStore by lazy { SettingsStore(this) }
     private var overlayController: SubtitleOverlayController? = null
     private var translatedTranscript = ""
+    private var sourceTranscript = ""
+    private var subtitleSequence = 0L
+    private var lastAcceptedTranscript = ""
+    private var lastAsrLatencyMs = 0L
+    private var lastTranslationLatencyMs = 0L
+    private var lastAudioRms = 0.0
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var utteranceChannel: Channel<ByteArray>? = null
     private val contextBuffer = TranslationContextBuffer()
@@ -134,7 +140,7 @@ class AudioCaptureService : Service() {
             },
             onCloseRequested = { overlayController?.hide() },
             onSettingsRequested = { },
-            onRestartRequested = { translatedTranscript = ""; overlayController?.updateTranscripts("", "") },
+            onRestartRequested = { translatedTranscript = ""; sourceTranscript = ""; lastAcceptedTranscript = ""; contextBuffer.clear(); overlayController?.updateTranscripts("", "", ++subtitleSequence) },
             onRestartAppRequested = { },
             onLockStateChanged = { }
         )
@@ -155,32 +161,43 @@ class AudioCaptureService : Service() {
         serviceScope.launch {
             for (pcm in channel) {
                 publishStatus("ASR_REQUEST", "ส่งเสียง ${pcm.size} bytes ไป Gemini Transcribe 1")
-                val transcript = try {
+                publishStatus("PIPELINE_ASR", "ASR_RUNNING: ส่งเสียง ${pcm.size} bytes ไป Gemini Transcribe 1")
+                val asrStartedAt = SystemClock.elapsedRealtime()
+                val rawTranscript = try {
                     GeminiClient.transcribeAudio(geminiApiKey.orEmpty(), pcm, SAMPLE_RATE).trim()
                 } catch (error: Exception) {
-                    publishStatus("ASR_ERROR", error.message ?: error.javaClass.simpleName)
+                    publishStatus("ASR_ERROR", "ASR_REQUEST_FAILED: ${error.message ?: error.javaClass.simpleName}")
                     Log.e(TAG, "ASR request failed", error)
                     ""
                 }
-                if (transcript.isBlank()) continue
-                publishStatus("ASR_OK", "ถอดเสียงสำเร็จ ${transcript.length} ตัวอักษร")
+                lastAsrLatencyMs = SystemClock.elapsedRealtime() - asrStartedAt
+                if (rawTranscript.isBlank()) continue
+                val transcript = mergeTranscript(lastAcceptedTranscript, rawTranscript)
+                if (transcript.isBlank() || transcript == lastAcceptedTranscript) {
+                    publishStatus("ASR_DUPLICATE", "ASR_DUPLICATE_SUPPRESSED: transcript ซ้ำกับช่วงก่อนหน้า")
+                    continue
+                }
+                lastAcceptedTranscript = transcript.takeLast(240)
+                publishStatus("PIPELINE_CONTEXT", "ASR_OK: ${lastAsrLatencyMs}ms | ${transcript.length} ตัวอักษร | เตรียม context 3 turns")
 
-                publishStatus("TRANSLATION_REQUEST", "ส่งข้อความจาก ASR ไป Gemini 3.8 Flash")
+                publishStatus("PIPELINE_TRANSLATION", "TRANSLATION_RUNNING: ส่งข้อความไป Gemini 3.8 Flash")
+                val translationStartedAt = SystemClock.elapsedRealtime()
                 val translated = try {
                     GeminiClient.translateText(
                         geminiApiKey.orEmpty(), transcript, contextBuffer.snapshot()
                     ).trim()
                 } catch (error: Exception) {
-                    publishStatus("TRANSLATION_ERROR", error.message ?: error.javaClass.simpleName)
+                    publishStatus("TRANSLATION_ERROR", "TRANSLATION_REQUEST_FAILED: ${error.message ?: error.javaClass.simpleName}")
                     Log.e(TAG, "Thai translation request failed", error)
                     ""
                 }
+                lastTranslationLatencyMs = SystemClock.elapsedRealtime() - translationStartedAt
                 if (translated.isNotBlank()) {
                     val clean = translated.removePrefix("Thai:").removePrefix("ไทย:").trim()
                     if (clean.isNotBlank()) {
                         contextBuffer.add(clean)
-                        publishStatus("TRANSLATION_OK", "แปลเป็นภาษาไทยสำเร็จ ${clean.length} ตัวอักษร")
-                        withContext(Dispatchers.Main) { broadcastSubtitle(clean) }
+                        publishStatus("PIPELINE_OVERLAY", "TRANSLATION_OK: ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms | ส่งคำบรรยายแล้ว")
+                        withContext(Dispatchers.Main) { broadcastSubtitle(transcript, clean) }
                         appendLog(clean)
                     }
                 }
@@ -248,6 +265,7 @@ class AudioCaptureService : Service() {
                             offset += 2
                         }
                         val rms = if (samples > 0) sqrt(sumSquares / samples) else 0.0
+                        lastAudioRms = rms
                         rmsSum += rms
                         if (rms < 40.0) silentChunks++
 
@@ -266,7 +284,7 @@ class AudioCaptureService : Service() {
                             publishStatus(
                                 "AUDIO_METRICS",
                                 "รับข้อมูล ${totalBytes / 1024} KB | chunks=$readChunks | " +
-                                    "RMS เฉลี่ย=${averageRms.toInt()} | silent=$silentChunks | " +
+                                    "RMS=${averageRms.toInt()} (${if (averageRms > 0) (20.0 * kotlin.math.log10(averageRms / 32768.0)).toInt() else -96} dBFS) | ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms | silent=$silentChunks | " +
                                     "VAD=$vadSegments | queue_drop=$droppedUtterances"
                             )
                             lastMetricsAt = now
@@ -320,14 +338,39 @@ class AudioCaptureService : Service() {
         sendBroadcast(intent)
     }
 
-    private fun broadcastSubtitle(text: String) {
+    private fun broadcastSubtitle(source: String, translated: String) {
         val intent = Intent(MainActivity.ACTION_NEW_SUBTITLE).apply {
             setPackage(packageName)
-            putExtra("subtitle_text", text)
+            putExtra("subtitle_text", translated)
         }
         sendBroadcast(intent)
-        translatedTranscript = (translatedTranscript + text + "\n").takeLast(12000)
-        overlayController?.updateTranscripts(null, translatedTranscript)
+        sourceTranscript = (sourceTranscript + source + "\n").takeLast(12000)
+        translatedTranscript = (translatedTranscript + translated + "\n").takeLast(12000)
+        subtitleSequence += 1
+        publishStatus("PIPELINE_OVERLAY", "OVERLAY_UPDATED: seq=$subtitleSequence | RMS=${lastAudioRms.toInt()} | ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms")
+        overlayController?.updateTranscripts(sourceTranscript, translatedTranscript, subtitleSequence)
+    }
+
+    private fun mergeTranscript(previous: String, current: String): String {
+        val clean = current.replace(Regex("\\s+"), " ").trim()
+        if (clean.isBlank()) return ""
+        if (previous.isBlank()) return clean
+        if (previous == clean || previous.endsWith(clean) || clean.startsWith(previous)) return clean
+        val maxOverlap = minOf(previous.length, clean.length, 80)
+        for (overlap in maxOverlap downTo 4) {
+            if (previous.takeLast(overlap).equals(clean.take(overlap), ignoreCase = true)) {
+                return previous + clean.drop(overlap)
+            }
+        }
+        val previousWords = previous.split(' ')
+        val currentWords = clean.split(' ')
+        val wordOverlap = minOf(previousWords.size, currentWords.size, 8)
+        for (count in wordOverlap downTo 2) {
+            if (previousWords.takeLast(count).joinToString(" ").equals(currentWords.take(count).joinToString(" "), true)) {
+                return (previousWords + currentWords.drop(count)).joinToString(" ")
+            }
+        }
+        return clean
     }
 
     private fun appendLog(text: String) {
