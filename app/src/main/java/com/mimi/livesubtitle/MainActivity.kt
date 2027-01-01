@@ -35,6 +35,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var projectionManager: MediaProjectionManager
     private val settingsStore by lazy { SettingsStore(this) }
     private val geminiKeyStore by lazy { GeminiKeyStore(this) }
+    private val asrPrefs by lazy { getSharedPreferences("asr_config", MODE_PRIVATE) }
     private var isCapturing = false
     private var pendingStartAfterOverlayPermission = false
 
@@ -133,7 +134,7 @@ class MainActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
         })
         titleCol.addView(TextView(this).apply {
-            text = "Gemini 3.5 Live • JP/ZH → ไทย (16kHz)"
+            text = "SenseVoice ASR • Gemini 3.5 Parallel"
             textSize = 12f
             setTextColor(COLOR_ACCENT_LIGHT)
         })
@@ -167,7 +168,7 @@ class MainActivity : AppCompatActivity() {
         heroCard.addView(startButton, matchWidth())
 
         statusSubText = TextView(this).apply {
-            text = "แตะเริ่มเพื่อจับเสียงญี่ปุ่น/จีนและแสดงซับไทยไหลต่อเนื่อง"
+            text = "ถอดเสียงไวด้วย SenseVoice แล้วสตรีมแปลไทยขนานด้วย Gemini 3.5"
             textSize = 12f
             setTextColor(COLOR_TEXT_MUTED)
             gravity = Gravity.CENTER
@@ -180,8 +181,8 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         }
         val (stateChip, stateVal) = metricChip("สถานะ", "รอเริ่ม", COLOR_TEXT_PRIMARY)
-        val (latChip, latVal) = metricChip("ความเร็ว", "-- ms", COLOR_ACCENT_LIGHT)
-        val (keyChip, keyVal) = metricChip("API Key", "กำลังตรวจ...", COLOR_AMBER)
+        val (latChip, latVal) = metricChip("ความเร็วรวม", "-- ms", COLOR_ACCENT_LIGHT)
+        val (keyChip, keyVal) = metricChip("Gemini Key", "กำลังตรวจ...", COLOR_AMBER)
         metricStateValue = stateVal
         metricLatencyValue = latVal
         metricKeyValue = keyVal
@@ -228,6 +229,56 @@ class MainActivity : AppCompatActivity() {
         feedCard.addView(subtitleText, matchWidth())
         root.addView(feedCard, cardMargin())
 
+        // SenseVoice ASR Config Card (Pre-filled)
+        val asrCard = cardContainer()
+        asrCard.addView(cardTitle("ASR Endpoint (SenseVoice)"))
+        val endpointInput = EditText(this).apply {
+            hint = "Endpoint URL"
+            setText(asrPrefs.getString("endpoint", SenseVoiceClient.DEFAULT_ENDPOINT))
+            setSingleLine(true)
+            textSize = 13f
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setHintTextColor(COLOR_TEXT_MUTED)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = roundedDrawable(COLOR_INPUT_BG, dp(12), COLOR_BORDER)
+        }
+        asrCard.addView(endpointInput, matchWidth(marginBottomDp = 8))
+
+        val modelInput = EditText(this).apply {
+            hint = "Model Name (เช่น Sensvoice)"
+            setText(asrPrefs.getString("model", SenseVoiceClient.DEFAULT_MODEL))
+            setSingleLine(true)
+            textSize = 13f
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setHintTextColor(COLOR_TEXT_MUTED)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = roundedDrawable(COLOR_INPUT_BG, dp(12), COLOR_BORDER)
+        }
+        asrCard.addView(modelInput, matchWidth(marginBottomDp = 8))
+
+        val asrKeyInput = EditText(this).apply {
+            hint = "ASR API Key (เว้นว่างได้ถ้าไม่ใช้)"
+            setText(asrPrefs.getString("api_key", ""))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+            textSize = 13f
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setHintTextColor(COLOR_TEXT_MUTED)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = roundedDrawable(COLOR_INPUT_BG, dp(12), COLOR_BORDER)
+        }
+        asrCard.addView(asrKeyInput, matchWidth(marginBottomDp = 10))
+        asrCard.addView(secondaryButton("บันทึกค่า ASR") {
+            asrPrefs.edit()
+                .putString("endpoint", endpointInput.text?.toString().orEmpty().trim().ifBlank { SenseVoiceClient.DEFAULT_ENDPOINT })
+                .putString("model", modelInput.text?.toString().orEmpty().trim().ifBlank { SenseVoiceClient.DEFAULT_MODEL })
+                .putString("api_key", asrKeyInput.text?.toString().orEmpty().trim())
+                .apply()
+            sendBroadcast(Intent(ACTION_SETTINGS_CHANGED).setPackage(packageName))
+            Toast.makeText(this, "บันทึกค่า SenseVoice ASR แล้ว", Toast.LENGTH_SHORT).show()
+        }, matchWidth())
+        root.addView(asrCard, cardMargin())
+
         // Gemini API Key Card
         val keyCard = cardContainer()
         keyCard.addView(cardTitle("Google Gemini API Key"))
@@ -242,7 +293,7 @@ class MainActivity : AppCompatActivity() {
             background = roundedDrawable(COLOR_INPUT_BG, dp(12), COLOR_BORDER)
         }
         keyCard.addView(apiKeyInput, matchWidth(marginBottomDp = 10))
-        keyCard.addView(secondaryButton("บันทึก API Key แบบเข้ารหัส") {
+        keyCard.addView(secondaryButton("บันทึก Gemini API Key") {
             val value = apiKeyInput.text?.toString().orEmpty().trim()
             if (value.isBlank()) {
                 Toast.makeText(this, "กรุณาวาง API Key ก่อนบันทึก", Toast.LENGTH_SHORT).show()
@@ -260,7 +311,7 @@ class MainActivity : AppCompatActivity() {
         val promptCard = cardContainer()
         promptCard.addView(cardTitle("แนวทางการแปล (Prompt เพิ่มเติม)"))
         promptCard.addView(TextView(this).apply {
-            text = "ระบบล็อกแปลญี่ปุ่น/จีน → ไทยแบบไหลต่อเนื่อง พร้อมกรองเสียงเงียบและจำบริบท 6 ประโยค"
+            text = "ส่งบริบทคู่ (ต้นฉบับญี่ปุ่น/จีน → ไทย) 6 ประโยคล่าสุด + สรุปฉากเบื้องหลังอัตโนมัติ"
             textSize = 12f
             setTextColor(COLOR_TEXT_MUTED)
             setPadding(0, 0, 0, dp(10))
@@ -354,7 +405,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateTelemetry(state: String, detail: String) {
-        val latencyMatch = Regex("(\\d+)ms").find(detail)?.groupValues?.get(1)
+        val latencyMatch = Regex("LIVE=(\\d+)ms").find(detail)?.groupValues?.get(1)
+            ?: Regex("(\\d+)ms").find(detail)?.groupValues?.get(1)
         if (latencyMatch != null) {
             metricLatencyValue.text = "${latencyMatch} ms"
         }
@@ -373,18 +425,18 @@ class MainActivity : AppCompatActivity() {
                     setIdleButton()
                 }
                 setStatusPill("● แจ้งเตือน", COLOR_RED, Color.rgb(55, 20, 24), Color.rgb(127, 29, 29))
-                metricStateValue.text = if (state.contains("QUOTA")) "พักโควต้า" else "ผิดพลาด"
+                metricStateValue.text = if (state.contains("QUOTA")) "พักโควต้า" else if (state.startsWith("ASR")) "ASR ผิดพลาด" else "ผิดพลาด"
                 statusSubText.text = detail.take(110).ifBlank { state }
             }
             state == "PIPELINE_STREAMING" -> {
                 setStatusPill("● กำลังแปลสด", COLOR_ACCENT_LIGHT, Color.rgb(18, 36, 66), COLOR_ACCENT)
                 metricStateValue.text = "กำลังแปล"
-                statusSubText.text = "กำลังสตรีมคำแปลจาก Gemini 3.5..."
+                statusSubText.text = detail.take(80)
             }
             state == "PIPELINE_OVERLAY" || state == "AUDIO_RUNNING" || state == "VAD_SPEECH" -> {
                 setStatusPill("● กำลังแปลสด", COLOR_GREEN, Color.rgb(16, 42, 36), Color.rgb(22, 101, 74))
-                metricStateValue.text = if (state == "VAD_SPEECH") "จับเสียงพูด" else "ทำงานปกติ"
-                statusSubText.text = "จับเสียง 16 kHz และแปลไหลต่อเนื่องอยู่"
+                metricStateValue.text = if (state == "VAD_SPEECH") "ฟังเสียงพูด" else "ทำงานปกติ"
+                statusSubText.text = detail.take(90)
             }
             state == "PIPELINE_SILENT" -> {
                 metricStateValue.text = "ข้ามเสียงเงียบ"
@@ -645,7 +697,7 @@ class MainActivity : AppCompatActivity() {
             setActiveButton()
             setStatusPill("● กำลังเริ่ม...", COLOR_ACCENT_LIGHT, Color.rgb(18, 36, 66), COLOR_ACCENT)
             metricStateValue.text = "กำลังเริ่ม"
-            statusSubText.text = "กำลังเชื่อมต่อระบบจับเสียง 16 kHz..."
+            statusSubText.text = "เชื่อมต่อ SenseVoice ASR + Gemini 3.5..."
             subtitleText.text = PLACEHOLDER_SUBTITLE
         } catch (error: Exception) {
             isCapturing = false
@@ -662,7 +714,7 @@ class MainActivity : AppCompatActivity() {
         setIdleButton()
         setStatusPill("● หยุดแล้ว", COLOR_TEXT_MUTED, COLOR_SURFACE_ALT, COLOR_BORDER)
         metricStateValue.text = "หยุดแล้ว"
-        statusSubText.text = "แตะเริ่มเพื่อจับเสียงญี่ปุ่น/จีนและแสดงซับไทยไหลต่อเนื่อง"
+        statusSubText.text = "ถอดเสียงไวด้วย SenseVoice แล้วสตรีมแปลไทยขนานด้วย Gemini 3.5"
     }
 
     private fun getLogFilePath(): String {

@@ -3,12 +3,6 @@ package com.mimi.livesubtitle
 import java.io.ByteArrayOutputStream
 import kotlin.math.sqrt
 
-/**
- * Low-latency VAD tuned for continuous JP/ZH live subtitles:
- * - 200ms pre-roll preserves opening syllables
- * - 240ms silence cut (tightens to 120ms after 1.6s soft limit)
- * - 2.6s hard cap so subtitles never lag behind fast speakers
- */
 internal class VoiceActivitySegmenter(
     private val sampleRate: Int,
     private val silenceThresholdMs: Double = 240.0,

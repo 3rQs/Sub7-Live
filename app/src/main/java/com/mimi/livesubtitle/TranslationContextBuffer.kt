@@ -15,6 +15,17 @@ internal class TranslationContextBuffer(private val capacity: Int = 3) {
     }
 
     @Synchronized
+    fun addPair(source: String, translated: String) {
+        val s = source.trim().take(120)
+        val t = translated.trim().take(160)
+        if (t.isBlank()) return
+        val entry = if (s.isNotBlank()) "$s => $t" else t
+        values.addLast(entry)
+        addedCount++
+        while (values.size > capacity) values.removeFirst()
+    }
+
+    @Synchronized
     fun snapshot(): List<String> = values.toList()
 
     @Synchronized
