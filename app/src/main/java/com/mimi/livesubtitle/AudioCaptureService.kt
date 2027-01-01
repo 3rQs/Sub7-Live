@@ -77,7 +77,9 @@ class AudioCaptureService : Service() {
         logFilePath = intent?.getStringExtra("log_file_path")
         geminiApiKey = intent?.getStringExtra("gemini_api_key")
 
+        publishStatus("STARTING", "กำลังเริ่ม MediaProjection Service")
         if (data == null || resultCode != android.app.Activity.RESULT_OK) {
+            publishStatus("ERROR", "ไม่มีผลอนุญาต MediaProjection")
             Log.e(TAG, "Missing MediaProjection permission result")
             stopSelf(startId)
             return START_NOT_STICKY
@@ -92,18 +94,22 @@ class AudioCaptureService : Service() {
         )
 
         try {
+            publishStatus("PROJECTION", "กำลังขอ MediaProjection")
             val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection = manager.getMediaProjection(resultCode, data)
             if (mediaProjection != null) {
+                publishStatus("PROJECTION_OK", "ได้รับสิทธิ์จับเสียงระบบแล้ว")
                 showOverlay()
                 startAudioCapture()
             } else {
+                publishStatus("ERROR", "Android ไม่คืนค่า MediaProjection")
                 Log.e(TAG, "MediaProjection was not created")
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf(startId)
             }
-        } catch (error: SecurityException) {
-            Log.e(TAG, "MediaProjection permission or foreground service type rejected", error)
+        } catch (error: Exception) {
+            publishStatus("ERROR", error.stackTraceToString())
+            Log.e(TAG, "Failed to initialize MediaProjection or capture service", error)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
         }
@@ -112,6 +118,7 @@ class AudioCaptureService : Service() {
 
     private fun showOverlay() {
         if (!Settings.canDrawOverlays(this)) {
+            publishStatus("ERROR", "ไม่ได้รับสิทธิ์แสดงหน้าต่างลอย (Overlay)")
             Log.e(TAG, "Overlay permission is not granted")
             return
         }
@@ -133,21 +140,34 @@ class AudioCaptureService : Service() {
         overlayController = controller
         controller.show(settingsStore.load())
         controller.updateStatusColor(Color.rgb(15, 159, 110))
+        publishStatus("OVERLAY_OK", "สร้างหน้าต่างลอยแล้ว")
     }
 
     private fun startAudioCapture() {
-        val projection = mediaProjection ?: return
+        val projection = mediaProjection ?: run {
+            publishStatus("ERROR", "ไม่มี MediaProjection สำหรับ AudioRecord")
+            return
+        }
+        publishStatus("AUDIO_INIT", "กำลังเตรียม AudioPlaybackCapture และ AudioRecord")
         val channel = Channel<ByteArray>(capacity = 2)
         utteranceChannel = channel
         serviceScope.launch {
             for (pcm in channel) {
-                val translated = GeminiClient.translateAudio(
-                    geminiApiKey.orEmpty(), pcm, SAMPLE_RATE, contextBuffer.snapshot()
-                )?.trim().orEmpty()
+                publishStatus("GEMINI_REQUEST", "ส่งเสียงไป Gemini เพื่อแปล")
+                val translated = try {
+                    GeminiClient.translateAudio(
+                        geminiApiKey.orEmpty(), pcm, SAMPLE_RATE, contextBuffer.snapshot()
+                    )?.trim().orEmpty()
+                } catch (error: Exception) {
+                    publishStatus("ERROR", "Gemini: " + (error.message ?: error.javaClass.simpleName))
+                    Log.e(TAG, "Gemini translation failed", error)
+                    ""
+                }
                 if (translated.isNotBlank()) {
                     val clean = translated.removePrefix("Thai:").removePrefix("ไทย:").trim()
                     if (clean.isNotBlank()) {
                         contextBuffer.add(clean)
+                        publishStatus("GEMINI_OK", "ได้รับคำแปลภาษาไทยแล้ว")
                         withContext(Dispatchers.Main) { broadcastSubtitle(clean) }
                         appendLog(clean)
                     }
@@ -163,6 +183,7 @@ class AudioCaptureService : Service() {
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBufferSize <= 0) {
+            publishStatus("ERROR", "AudioRecord buffer size ไม่ถูกต้อง: $minBufferSize")
             Log.e(TAG, "Invalid AudioRecord buffer size: $minBufferSize")
             stopSelf()
             return
@@ -179,7 +200,15 @@ class AudioCaptureService : Service() {
             .build()
         audioRecord = recorder
         recorder.startRecording()
+        if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            publishStatus("ERROR", "AudioRecord ไม่เข้าสู่สถานะ RECORDING")
+            recorder.release()
+            audioRecord = null
+            stopSelf()
+            return
+        }
         isRunning = true
+        publishStatus("AUDIO_RUNNING", "AudioRecord เริ่มแล้ว — รอเสียง Playback")
         captureThread = thread(name = "AudioCaptureThread", isDaemon = true) {
             val segmenter = VoiceActivitySegmenter(SAMPLE_RATE)
             val buffer = ByteArray(maxOf(minBufferSize, 4096))
@@ -188,15 +217,18 @@ class AudioCaptureService : Service() {
                     val read = recorder.read(buffer, 0, buffer.size)
                     if (read > 0) {
                         segmenter.push(buffer, read).forEach { utterance ->
+                            publishStatus("VAD_SPEECH", "VAD พบช่วงเสียงพูด " + utterance.size + " bytes")
                             if (channel.trySend(utterance).isFailure) Log.w(TAG, "Translation queue full; utterance dropped")
                         }
                     } else if (read < 0) {
+                        publishStatus("ERROR", "AudioRecord.read failed: $read")
                         Log.e(TAG, "AudioRecord read failed: $read")
                         break
                     }
                 }
                 segmenter.flush()?.let { channel.trySend(it) }
             } catch (error: Exception) {
+                publishStatus("ERROR", "Audio capture: " + (error.message ?: error.javaClass.simpleName))
                 Log.e(TAG, "Audio capture loop failed", error)
             } finally {
                 runCatching { recorder.stop() }
@@ -204,6 +236,16 @@ class AudioCaptureService : Service() {
                 if (audioRecord === recorder) audioRecord = null
             }
         }
+    }
+
+    private fun publishStatus(status: String, detail: String) {
+        Log.i(TAG, "STATUS[" + status + "] " + detail)
+        val intent = Intent(MainActivity.ACTION_RUNTIME_STATUS).apply {
+            setPackage(packageName)
+            putExtra("status", status)
+            putExtra("detail", detail.take(3000))
+        }
+        sendBroadcast(intent)
     }
 
     private fun broadcastSubtitle(text: String) {
@@ -239,6 +281,7 @@ class AudioCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        publishStatus("STOPPED", "AudioCaptureService หยุดทำงาน")
         isRunning = false
         utteranceChannel?.close()
         utteranceChannel = null
