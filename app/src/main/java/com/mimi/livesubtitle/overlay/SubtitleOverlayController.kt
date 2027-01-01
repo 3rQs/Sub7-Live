@@ -159,7 +159,7 @@ class SubtitleOverlayController(
             clampAndApply(persist = true, reason = "show-update")
             return
         }
-        settings = initial
+        settings = initial.copy(bilingual = false, playTranslatedAudio = false)
         customTextColor = initial.overlayTextColor
         customBgColor = initial.overlayBackgroundColor
         lastOrientation = context.resources.configuration.orientation
@@ -219,16 +219,16 @@ class SubtitleOverlayController(
     }
 
     fun updateSettings(value: UserSettings) {
-        val bilingualChanged = value.bilingual != settings.bilingual
+        val bilingualChanged = false
         val fontChanged = value.fontSizeSp != settings.fontSizeSp
-        settings = value
+        settings = value.copy(bilingual = false, playTranslatedAudio = false)
         customTextColor = value.overlayTextColor
         customBgColor = value.overlayBackgroundColor
         syncingPanelControls = true
         fontSlider?.progress = (value.fontSizeSp.toInt() - 12).coerceIn(0, 20)
         backgroundSlider?.progress = (value.backgroundAlpha * 100).toInt().coerceIn(0, 95)
         volumeSlider?.progress = (value.translatedVolume * 100).toInt().coerceIn(0, 200)
-        bilingualToggle?.isChecked = value.bilingual
+        bilingualToggle?.isChecked = false
         voiceToggle?.isChecked = value.playTranslatedAudio
         syncingPanelControls = false
         voiceGroup?.visibility = if (providerHasVoice()) View.VISIBLE else View.GONE
@@ -304,7 +304,7 @@ class SubtitleOverlayController(
             savedExpandedBounds?.let { b ->
                 params.x = b[0]; params.y = b[1]; params.width = b[2]; params.height = b[3]
             }
-            inputView?.visibility = if (settings.bilingual) View.VISIBLE else View.GONE
+            inputView?.visibility = View.GONE
             resizeHandle?.visibility = View.VISIBLE
             revealControlsTemporarily()
         }
@@ -1061,26 +1061,6 @@ class SubtitleOverlayController(
         addColorRow("สีตัวอักษร", listOf(Color.WHITE, Color.rgb(255, 224, 130), Color.rgb(128, 216, 255), Color.rgb(167, 243, 208), Color.rgb(249, 168, 212)), true)
         addColorRow("สีพื้นหลัง", listOf(Color.BLACK, Color.rgb(12, 16, 24), Color.rgb(30, 41, 59), Color.rgb(15, 23, 42), Color.rgb(30, 27, 75)), false)
 
-        bilingualToggle = Switch(context).apply {
-            text = "แสดงต้นฉบับคู่กับคำแปล"
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            isChecked = settings.bilingual
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                thumbTintList = ColorStateList.valueOf(Color.WHITE)
-                trackTintList = ColorStateList.valueOf(Color.argb(155, 52, 130, 255))
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(36),
-            )
-            setOnCheckedChangeListener { _, checked ->
-                if (!syncingPanelControls) {
-                    onSettingsChanged { current -> current.copy(bilingual = checked) }
-                }
-            }
-        }
-        panel.addView(bilingualToggle)
 
         // Voice controls are available only for providers that can return translated audio.
         // Keep them in one group so provider changes hide/show the whole section.
@@ -1419,7 +1399,7 @@ class SubtitleOverlayController(
         }
     }
 
-    private fun effectiveBilingual(): Boolean = settings.bilingual && !sameLanguageMode
+    private fun effectiveBilingual(): Boolean = false
 
     /** Switch bilingual (split + divider) vs translation-only (full height scroll). */
     private fun applyLayoutMode() {
