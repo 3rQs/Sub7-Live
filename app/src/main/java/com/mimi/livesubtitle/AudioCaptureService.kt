@@ -358,8 +358,11 @@ class AudioCaptureService : Service() {
             putExtra("subtitle_text", translated)
         }
         sendBroadcast(intent)
-        sourceTranscript = (sourceTranscript + source + "\n").takeLast(12000)
-        translatedTranscript = (translatedTranscript + translated + "\n").takeLast(12000)
+        // Keep each completed utterance visually separated. The overlay's
+        // ScrollView then advances to the newest wrapped line without merging
+        // consecutive translated sentences into one paragraph.
+        sourceTranscript = (sourceTranscript + source.trim() + "\n\n").takeLast(12000)
+        translatedTranscript = (translatedTranscript + translated.trim() + "\n\n").takeLast(12000)
         subtitleSequence += 1
         publishStatus("PIPELINE_OVERLAY", "OVERLAY_UPDATED: seq=$subtitleSequence | RMS=${lastAudioRms.toInt()} | ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms")
         overlayController?.updateTranscripts(sourceTranscript, translatedTranscript, subtitleSequence)
