@@ -16,14 +16,15 @@ import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 
 /**
- * Two-stage speech pipeline:
- * 1) Gemini Transcribe 1 performs source-language ASR.
- * 2) Translation prefers the higher-quota Flash-Lite model and falls back to Flash.
+ * Gemini-Only Single Pipeline Client:
+ * Direct 16 kHz Audio -> Context-Aware Thai SSE Streaming on gemini-3.5-flash-lite
+ * with automatic fallback to gemini-3.8-flash on HTTP 429 and background scene memory.
  */
 object GeminiClient {
     private const val ASR_MODEL = "gemini-transcribe-1"
     private val TRANSLATION_MODELS = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash")
     private const val INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+    private const val SILENT_TOKEN = "[SILENT]"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -43,23 +44,215 @@ object GeminiClient {
     fun translationCooldownRemainingMs(): Long =
         (translationCooldownUntilMs - System.currentTimeMillis()).coerceAtLeast(0L)
 
+    /**
+     * Primary Gemini-Only method:
+     * Streams natural, context-aware Thai subtitles directly from PCM audio in 1 round-trip.
+     */
+    suspend fun streamTranslateAudioDirect(
+        apiKey: String,
+        pcm: ByteArray,
+        sampleRate: Int,
+        context: List<String>,
+        sceneSummary: String = "",
+        customPrompt: String = "",
+        onPartial: suspend (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
+        require(pcm.isNotEmpty()) { "Audio segment is empty" }
+
+        val remaining = translationCooldownRemainingMs()
+        if (remaining > 0L) {
+            throw TranslationQuotaException(
+                remaining,
+                "TRANSLATION_QUOTA_COOLDOWN: รออีก ${remaining / 1000}s ก่อนลองใหม่"
+            )
+        }
+
+        val recent = context.takeLast(6).joinToString("\n")
+        val instruction = buildString {
+            append("You are a real-time Thai subtitle translator. ")
+            append("Listen carefully to the audio clip, detect the spoken language automatically, and translate ONLY the spoken dialogue into natural, conversational, accurate Thai subtitles (1-2 concise lines). ")
+            append("Match the speaker's tone, emotion, gender cues, pronouns, and relationship using both the voice and the dialogue context. ")
+            append("Do not transcribe the source language, do not repeat previous subtitles, and do not add notes, labels, or markdown. ")
+            append("CRITICAL: If the audio contains only silence, music, background noise, or unintelligible sound with no clear speech, output ONLY: $SILENT_TOKEN")
+            if (sceneSummary.isNotBlank()) {
+                append("\n\nScene memory (characters, pronouns, context):\n")
+                append(sceneSummary.take(400))
+            }
+            if (recent.isNotBlank()) {
+                append("\n\nRecent Thai subtitles (for continuity only; do not repeat):\n")
+                append(recent)
+            }
+            if (customPrompt.isNotBlank()) {
+                append("\n\nAdditional user instructions:\n")
+                append(customPrompt.take(3000))
+            }
+            append("\n\nReturn only the Thai subtitle (or $SILENT_TOKEN).")
+        }
+
+        val audioObj = JSONObject()
+            .put("type", "audio")
+            .put("mime_type", "audio/wav")
+            .put("data", Base64.encodeToString(pcmToWav(pcm, sampleRate), Base64.NO_WRAP))
+
+        var lastQuotaFailure: HttpStatusException? = null
+        for (model in TRANSLATION_MODELS) {
+            val payload = JSONObject()
+                .put("model", model)
+                .put(
+                    "input",
+                    JSONArray()
+                        .put(audioObj)
+                        .put(JSONObject().put("type", "text").put("text", instruction))
+                )
+                .put(
+                    "generation_config",
+                    JSONObject()
+                        .put("temperature", 0.2)
+                        .put("max_output_tokens", 160)
+                )
+                .put("stream", true)
+
+            val request = Request.Builder()
+                .url(INTERACTIONS_URL)
+                .header("x-goog-api-key", apiKey)
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .header("Api-Revision", "2026-05-20")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            try {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val body = response.body?.string().orEmpty()
+                        if (response.code == 429) {
+                            lastQuotaFailure = HttpStatusException(429, "DIRECT_STREAM/$model: $body")
+                            return@use
+                        }
+                        throw HttpStatusException(response.code, "DIRECT_STREAM/$model: ${body.take(500)}")
+                    }
+
+                    val reader = response.body?.charStream()?.buffered()
+                        ?: throw IOException("Streaming response body is empty")
+                    val output = StringBuilder()
+                    var pendingData = StringBuilder()
+                    var lastPublishedLength = 0
+
+                    suspend fun consumeEvent(raw: String) {
+                        if (raw.isBlank()) return
+                        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
+                        if (json.optString("event_type") == "error") {
+                            val err = json.optJSONObject("error")
+                            throw IllegalStateException("STREAM_API_ERROR: ${err?.optString("message") ?: raw.take(300)}")
+                        }
+                        val delta = json.optJSONObject("delta") ?: return
+                        val piece = extractDeltaText(delta)
+                        if (piece.isBlank()) return
+                        output.append(piece)
+                        val current = output.toString().trimStart()
+                        if (current.startsWith("[SILENT", ignoreCase = true) || current.startsWith("SILENT", ignoreCase = true)) {
+                            return
+                        }
+                        if (current.length - lastPublishedLength >= 6 ||
+                            current.lastOrNull()?.let { it in listOf(' ', '!', '?', '.', '。', '！', '？') } == true
+                        ) {
+                            lastPublishedLength = current.length
+                            onPartial(current)
+                        }
+                    }
+
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) {
+                            consumeEvent(pendingData.toString())
+                            pendingData = StringBuilder()
+                        } else if (line.startsWith("data:")) {
+                            if (pendingData.isNotEmpty()) pendingData.append('\n')
+                            pendingData.append(line.substringAfter("data:").trimStart())
+                        }
+                    }
+                    consumeEvent(pendingData.toString())
+
+                    val finalText = output.toString().trim()
+                    if (finalText.isBlank() ||
+                        finalText.contains(SILENT_TOKEN, ignoreCase = true) ||
+                        finalText.equals("SILENT", ignoreCase = true)
+                    ) {
+                        return@withContext ""
+                    }
+                    onPartial(finalText)
+                    return@withContext finalText
+                }
+            } catch (error: HttpStatusException) {
+                if (error.statusCode == 429) {
+                    lastQuotaFailure = error
+                    continue
+                }
+                throw error
+            }
+        }
+
+        val quotaError = lastQuotaFailure
+        if (quotaError != null) {
+            val delayMs = parseRetryDelayMs(quotaError.responseBody).coerceAtLeast(5 * 60 * 1000L)
+            translationCooldownUntilMs = System.currentTimeMillis() + delayMs
+            translationCooldownDetail = quotaError.responseBody.take(300)
+            throw TranslationQuotaException(
+                delayMs,
+                "TRANSLATION_QUOTA_EXCEEDED: ทุกโมเดลสำรองตอบ HTTP_429; พักการส่งคำขอ ${delayMs / 60000} นาที"
+            )
+        }
+        ""
+    }
+
+    /**
+     * Lightweight background call to maintain a 3-line scene memory for pronoun & term consistency.
+     */
+    suspend fun summarizeSceneContext(
+        apiKey: String,
+        recentLines: List<String>,
+        previousSummary: String
+    ): String = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank() || recentLines.isEmpty() || isTranslationCoolingDown()) return@withContext ""
+        val prompt = buildString {
+            append("Update a very short 3-line Thai scene memory for live subtitle continuity.\n")
+            append("Include only: 1) Speaker roles & Thai pronouns used 2) Recurring names/terms 3) Current situation.\n")
+            append("Be ultra-concise (under 60 words total). Return only the 3 lines.\n")
+            if (previousSummary.isNotBlank()) {
+                append("\nPrevious memory:\n").append(previousSummary)
+            }
+            append("\n\nLatest translated lines:\n").append(recentLines.joinToString("\n"))
+        }
+        val payload = JSONObject()
+            .put("model", TRANSLATION_MODELS.first())
+            .put("input", JSONArray().put(JSONObject().put("type", "text").put("text", prompt)))
+            .put(
+                "generation_config",
+                JSONObject()
+                    .put("temperature", 0.1)
+                    .put("max_output_tokens", 120)
+            )
+        runCatching {
+            postInteraction(apiKey, payload, "SCENE_MEMORY", TRANSLATION_MODELS.first())
+        }.getOrDefault("")
+    }
+
     suspend fun transcribeAudio(apiKey: String, pcm: ByteArray, sampleRate: Int): String =
         withContext(Dispatchers.IO) {
             require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
             require(pcm.isNotEmpty()) { "Audio segment is empty" }
-
             val audio = JSONObject()
                 .put("type", "audio")
                 .put("mime_type", "audio/wav")
                 .put("data", Base64.encodeToString(pcmToWav(pcm, sampleRate), Base64.NO_WRAP))
-            val transcriptionConfig = JSONObject()
-                .put("mode", JSONObject().put("type", "verbatim"))
             val payload = JSONObject()
                 .put("model", ASR_MODEL)
                 .put("input", JSONArray().put(audio))
-                .put("generation_config", JSONObject()
-                    .put("transcription_config", transcriptionConfig))
-
+                .put(
+                    "generation_config",
+                    JSONObject().put("transcription_config", JSONObject().put("mode", JSONObject().put("type", "verbatim")))
+                )
             val result = postInteraction(apiKey, payload, "ASR", ASR_MODEL)
             result.ifBlank { throw IllegalStateException("ASR returned an empty transcript") }
         }
@@ -69,113 +262,15 @@ object GeminiClient {
         pcm: ByteArray,
         sampleRate: Int,
         customPrompt: String = ""
-    ): String = withContext(Dispatchers.IO) {
-        require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
-        require(pcm.isNotEmpty()) { "Audio segment is empty" }
-        val instruction = buildString {
-            append("Listen to the supplied audio. Identify the spoken language automatically and translate all audible speech into natural, accurate Thai. ")
-            append("Return only the Thai translation. Do not transcribe the source, add explanations, or invent missing speech. ")
-            if (customPrompt.isNotBlank()) append("Additional translation instructions: ").append(customPrompt.take(2000))
-        }
-        val audio = JSONObject()
-            .put("type", "audio")
-            .put("mime_type", "audio/wav")
-            .put("data", Base64.encodeToString(pcmToWav(pcm, sampleRate), Base64.NO_WRAP))
-        val payload = JSONObject()
-            .put("model", "gemini-3.8-flash")
-            .put("input", JSONArray()
-                .put(audio)
-                .put(JSONObject().put("type", "text").put("text", instruction)))
-            .put("generation_config", JSONObject().put("temperature", 0.2))
-        postInteraction(apiKey, payload, "DIRECT_AUDIO_TRANSLATION", "gemini-3.8-flash")
-    }
-
-    suspend fun streamTranslateText(
-        apiKey: String,
-        transcript: String,
-        context: List<String>,
-        customPrompt: String = "",
-        onPartial: suspend (String) -> Unit
-    ): String = withContext(Dispatchers.IO) {
-        require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
-        require(transcript.isNotBlank()) { "Transcript is empty" }
-        val remaining = translationCooldownRemainingMs()
-        if (remaining > 0L) throw TranslationQuotaException(
-            remaining, "TRANSLATION_QUOTA_COOLDOWN: รออีก ${remaining / 1000}s ก่อนลองใหม่"
-        )
-        val recent = context.takeLast(3).joinToString("\n")
-        val prompt = buildString {
-            append("Detect the source language automatically and translate into natural, accurate Thai. ")
-            append("Preserve meaning, names, emotion, speaker intent and terminology. Do not repeat previous lines. ")
-            if (customPrompt.isNotBlank()) append("Additional instructions: ").append(customPrompt.take(4000)).append(" ")
-            append("\nPrevious Thai context:\n").append(if (recent.isBlank()) "(none)" else recent)
-            append("\n\nSource transcript:\n").append(transcript)
-            append("\n\nReturn only the Thai translation.")
-        }
-        val payload = JSONObject()
-            .put("model", TRANSLATION_MODELS.first())
-            .put("input", JSONArray().put(JSONObject().put("type", "text").put("text", prompt)))
-            .put("generation_config", JSONObject().put("temperature", 0.2))
-            .put("stream", true)
-        val request = Request.Builder()
-            .url(INTERACTIONS_URL)
-            .header("x-goog-api-key", apiKey)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
-            .header("Api-Revision", "2026-05-20")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                val body = response.body?.string().orEmpty()
-                if (response.code == 429) {
-                    val delayMs = parseRetryDelayMs(body).coerceAtLeast(5 * 60 * 1000L)
-                    translationCooldownUntilMs = System.currentTimeMillis() + delayMs
-                    translationCooldownDetail = body.take(300)
-                    throw TranslationQuotaException(delayMs, "STREAM_TRANSLATION_HTTP_429: ${body.take(300)}")
-                }
-                throw HttpStatusException(response.code, "STREAM_TRANSLATION: ${body.take(500)}")
-            }
-            val reader = response.body?.charStream()?.buffered()
-                ?: throw IOException("Streaming response body is empty")
-            val output = StringBuilder()
-            var pendingData = StringBuilder()
-            var lastPublishedLength = 0
-            suspend fun consumeEvent(raw: String) {
-                if (raw.isBlank()) return
-                val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
-                val eventType = json.optString("event_type")
-                if (eventType == "error") {
-                    val err = json.optJSONObject("error")
-                    throw IllegalStateException("STREAM_API_ERROR: ${err?.optString("message") ?: raw.take(300)}")
-                }
-                val delta = json.optJSONObject("delta") ?: return
-                val piece = extractDeltaText(delta)
-                if (piece.isBlank()) return
-                output.append(piece)
-                val current = output.toString()
-                if (current.length - lastPublishedLength >= 8 || current.lastOrNull()?.let { it in listOf('。','！','？','!','?','.') } == true) {
-                    lastPublishedLength = current.length
-                    onPartial(current)
-                }
-            }
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) {
-                    consumeEvent(pendingData.toString())
-                    pendingData = StringBuilder()
-                } else if (line.startsWith("data:")) {
-                    if (pendingData.isNotEmpty()) pendingData.append('\n')
-                    pendingData.append(line.substringAfter("data:").trimStart())
-                }
-            }
-            consumeEvent(pendingData.toString())
-            val finalText = output.toString().trim()
-            if (finalText.isBlank()) throw IllegalStateException("STREAM_TRANSLATION_EMPTY: ไม่ได้รับ text delta จาก API")
-            onPartial(finalText)
-            finalText
-        }
-    }
+    ): String = streamTranslateAudioDirect(
+        apiKey = apiKey,
+        pcm = pcm,
+        sampleRate = sampleRate,
+        context = emptyList(),
+        sceneSummary = "",
+        customPrompt = customPrompt,
+        onPartial = {}
+    )
 
     private fun extractDeltaText(value: Any?): String {
         val found = StringBuilder()
@@ -195,73 +290,6 @@ object GeminiClient {
         }
         visit(value)
         return found.toString()
-    }
-
-    suspend fun translateText(
-        apiKey: String,
-        transcript: String,
-        context: List<String>,
-        customPrompt: String = ""
-    ): String = withContext(Dispatchers.IO) {
-        require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
-        require(transcript.isNotBlank()) { "Transcript is empty" }
-
-        val remaining = translationCooldownRemainingMs()
-        if (remaining > 0L) {
-            throw TranslationQuotaException(
-                remaining,
-                "TRANSLATION_QUOTA_COOLDOWN: รออีก ${remaining / 1000}s ก่อนลองใหม่"
-            )
-        }
-
-        val recent = context.takeLast(3).joinToString("\n")
-        val prompt = buildString {
-            append("Detect the source language automatically; Japanese and Chinese are common priority languages, but support any language. Translate into natural, accurate Thai. ")
-            append("Preserve meaning, emotion, speaker intent, names, domain terminology, pronouns, honorifics, and relationships. ")
-            append("Do not add details or omit spoken meaning. ")
-            if (customPrompt.isNotBlank()) {
-                append("Additional user translation instructions (follow unless they conflict with accuracy): ")
-                append(customPrompt.take(4000))
-                append(" ")
-            }
-            append("Use the preceding Thai lines only as context for consistency; do not repeat them. ")
-            append("\nPrevious Thai context:\n")
-            append(if (recent.isBlank()) "(none)" else recent)
-            append("\n\nSource transcript (language detected from the text):\n")
-            append(transcript)
-            append("\n\nReturn only the Thai translation. No explanations, labels, or markdown.")
-        }
-        val payload = JSONObject()
-            .put("input", JSONArray().put(JSONObject()
-                .put("type", "text")
-                .put("text", prompt)))
-            .put("generation_config", JSONObject().put("temperature", 0.2))
-
-        var lastQuotaFailure: HttpStatusException? = null
-        for (model in TRANSLATION_MODELS) {
-            try {
-                val result = postInteraction(apiKey, JSONObject(payload.toString()).put("model", model), "TRANSLATION", model)
-                if (result.isNotBlank()) return@withContext result
-            } catch (error: HttpStatusException) {
-                if (error.statusCode == 429) {
-                    lastQuotaFailure = error
-                    continue
-                }
-                throw error
-            }
-        }
-
-        val quotaError = lastQuotaFailure
-        if (quotaError != null) {
-            val delayMs = parseRetryDelayMs(quotaError.responseBody).coerceAtLeast(5 * 60 * 1000L)
-            translationCooldownUntilMs = System.currentTimeMillis() + delayMs
-            translationCooldownDetail = quotaError.responseBody.take(300)
-            throw TranslationQuotaException(
-                delayMs,
-                "TRANSLATION_QUOTA_EXCEEDED: ทุกโมเดลสำรองตอบ HTTP_429; พักการส่งคำขอ ${delayMs / 60000} นาที. ${translationCooldownDetail}"
-            )
-        }
-        throw IllegalStateException("TRANSLATION_FAILED: ไม่มีโมเดลแปลภาษาที่ส่งผลลัพธ์ได้")
     }
 
     private class HttpStatusException(
@@ -290,9 +318,7 @@ object GeminiClient {
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
                         val failure = HttpStatusException(response.code, "$stage/$model: $body")
-                        // A 429 is a quota/rate-limit signal, not a transient server error.
-                        // Never hammer the same model with immediate retries.
-                        if (response.code == 429 || response.code in 400..499 && response.code != 408) {
+                        if (response.code == 429 || (response.code in 400..499 && response.code != 408)) {
                             throw failure
                         }
                         if (attempt == 2) throw failure
@@ -302,7 +328,7 @@ object GeminiClient {
                         val result = extractText(root)
                         if (result.isBlank()) {
                             val status = root.optString("status", "unknown")
-                            throw IllegalStateException("$stage EMPTY_RESPONSE: status=$status, model=$model, keys=${root.keys().asSequence().toList()}")
+                            throw IllegalStateException("$stage EMPTY_RESPONSE: status=$status, model=$model")
                         }
                         return result
                     }
