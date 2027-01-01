@@ -275,7 +275,7 @@ class AudioCaptureService : Service() {
                         rmsSum += rms
                         if (rms < 40.0) silentChunks++
 
-                        channel.trySend(buffer.copyOf(read)).onFailure { droppedUtterances++ }
+                        if (channel.trySend(buffer.copyOf(read)).isFailure) droppedUtterances++
                         segmenter.push(buffer, read).forEach {
                             vadSegments++
                             publishStatus("VAD_SPEECH", "VAD พบเสียงพูด — ส่งเสียงเข้า Live stream ต่อเนื่อง")
