@@ -8,7 +8,7 @@ class SettingsStore(context: Context) {
     fun load(): UserSettings = UserSettings(
         fontSizeSp = prefs.getFloat("fontSizeSp", 20f),
         backgroundAlpha = prefs.getFloat("backgroundAlpha", 0.82f),
-        bilingual = prefs.getBoolean("bilingual", false),
+        bilingual = false,
         playTranslatedAudio = prefs.getBoolean("playTranslatedAudio", false),
         translatedVolume = prefs.getFloat("translatedVolume", 1f),
         overlayWidthDp = prefs.getInt("overlayWidthDp", 320),
@@ -22,11 +22,11 @@ class SettingsStore(context: Context) {
 
     @Synchronized
     fun update(transform: (UserSettings) -> UserSettings): UserSettings {
-        val value = transform(load())
+        val value = transform(load()).copy(bilingual = false, playTranslatedAudio = false)
         prefs.edit()
             .putFloat("fontSizeSp", value.fontSizeSp)
             .putFloat("backgroundAlpha", value.backgroundAlpha)
-            .putBoolean("bilingual", value.bilingual)
+            .putBoolean("bilingual", false)
             .putBoolean("playTranslatedAudio", value.playTranslatedAudio)
             .putFloat("translatedVolume", value.translatedVolume)
             .putInt("overlayWidthDp", value.overlayWidthDp)
