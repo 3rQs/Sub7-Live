@@ -28,6 +28,13 @@ import java.io.FileWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class AudioCaptureService : Service() {
     private var mediaProjection: MediaProjection? = null
@@ -40,6 +47,9 @@ class AudioCaptureService : Service() {
     private val settingsStore by lazy { SettingsStore(this) }
     private var overlayController: SubtitleOverlayController? = null
     private var translatedTranscript = ""
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var utteranceChannel: Channel<ByteArray>? = null
+    private val contextBuffer = TranslationContextBuffer()
 
     private val settingsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -112,26 +122,40 @@ class AudioCaptureService : Service() {
 
     private fun startAudioCapture() {
         val projection = mediaProjection ?: return
-        isRunning = true
+        val channel = Channel<ByteArray>(capacity = 2)
+        utteranceChannel = channel
+        serviceScope.launch {
+            for (pcm in channel) {
+                val translated = GeminiClient.translateAudio(
+                    geminiApiKey.orEmpty(), pcm, SAMPLE_RATE, contextBuffer.snapshot()
+                )?.trim().orEmpty()
+                if (translated.isNotBlank()) {
+                    val clean = translated.removePrefix("Thai:").removePrefix("ไทย:").trim()
+                    if (clean.isNotBlank()) {
+                        contextBuffer.add(clean)
+                        withContext(Dispatchers.Main) { broadcastSubtitle(clean) }
+                        appendLog(clean)
+                    }
+                }
+            }
+        }
         val config = AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
             .build()
-
-        val sampleRate = 44100
-        val channelConfig = AudioFormat.CHANNEL_IN_MONO
-        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-        val minBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+        val minBufferSize = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
         if (minBufferSize <= 0) {
             Log.e(TAG, "Invalid AudioRecord buffer size: $minBufferSize")
             stopSelf()
             return
         }
         val format = AudioFormat.Builder()
-            .setSampleRate(sampleRate)
-            .setChannelMask(channelConfig)
-            .setEncoding(audioFormat)
+            .setSampleRate(SAMPLE_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .build()
         val recorder = AudioRecord.Builder()
             .setAudioFormat(format)
@@ -140,106 +164,31 @@ class AudioCaptureService : Service() {
             .build()
         audioRecord = recorder
         recorder.startRecording()
-
+        isRunning = true
         captureThread = thread(name = "AudioCaptureThread", isDaemon = true) {
-            val buffer = ByteArray(minBufferSize * 2)
-            while (isRunning && !Thread.currentThread().isInterrupted) {
-                val read = recorder.read(buffer, 0, buffer.size)
-                if (read > 0) sendAudioToGemini(buffer.copyOf(read), sampleRate)
-                else if (read < 0) Log.e(TAG, "AudioRecord read failed: $read")
-            }
-            runCatching { recorder.stop() }
-            recorder.release()
-        }
-    }
-
-    private fun sendAudioToGemini(pcm: ByteArray, sampleRate: Int) {
-        val key = geminiApiKey
-        if (key.isNullOrBlank() || key == "[GEMINI_API_KEY]") {
-            Log.e(TAG, "Gemini API key not set")
-            return
-        }
-        val base64Audio = Base64.encodeToString(pcm, Base64.NO_WRAP)
-        val json = """
-        {
-          "contents": [{
-            "parts": [{
-              "inline_data": {
-                "mime_type": "audio/pcm",
-                "data": "$base64Audio"
-              }
-            },
-            {
-              "text": "แปลงเสียงนี้เป็นข้อความภาษาไทย และถ้าเป็นภาษาอื่นให้แปลเป็นภาษาไทย แสดงเฉพาะข้อความที่แปลแล้วเท่านั้น ห้ามมีคำอธิบายเพิ่ม"
-            }]
-          }]
-        }
-        """
-        thread(name = "GeminiSender", isDaemon = true) {
-            var connection: HttpURLConnection? = null
+            val segmenter = VoiceActivitySegmenter(SAMPLE_RATE)
+            val buffer = ByteArray(maxOf(minBufferSize, 4096))
             try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash-latest:generateContent?key=$key")
-                connection = url.openConnection() as HttpURLConnection
-                connection.requestMethod = "POST"
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json")
-                connection.connectTimeout = 10000
-                connection.readTimeout = 15000
-                connection.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-                val responseCode = connection.responseCode
-                val response = if (responseCode in 200..299) {
-                    connection.inputStream.bufferedReader().use { it.readText() }
-                } else {
-                    connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                }
-                if (responseCode in 200..299) {
-                    val translated = extractTextFromGeminiResponse(response)
-                    if (translated.isNotBlank()) {
-                        mainHandler.post { broadcastSubtitle(translated) }
-                        appendLog(translated)
+                while (isRunning && !Thread.currentThread().isInterrupted) {
+                    val read = recorder.read(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        segmenter.push(buffer, read).forEach { utterance ->
+                            if (channel.trySend(utterance).isFailure) Log.w(TAG, "Translation queue full; utterance dropped")
+                        }
+                    } else if (read < 0) {
+                        Log.e(TAG, "AudioRecord read failed: $read")
+                        break
                     }
-                } else {
-                    Log.e(TAG, "Gemini error $responseCode: $response")
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Gemini request failed", e)
+                segmenter.flush()?.let { channel.trySend(it) }
+            } catch (error: Exception) {
+                Log.e(TAG, "Audio capture loop failed", error)
             } finally {
-                connection?.disconnect()
+                runCatching { recorder.stop() }
+                recorder.release()
+                if (audioRecord === recorder) audioRecord = null
             }
         }
-    }
-
-    private fun extractTextFromGeminiResponse(response: String): String {
-        // Minimal JSON-string extraction with escaped characters handled.
-        val marker = "\"text\""
-        val markerAt = response.indexOf(marker)
-        if (markerAt < 0) return ""
-        val colon = response.indexOf(':', markerAt + marker.length)
-        val quote = response.indexOf('"', colon + 1)
-        if (colon < 0 || quote < 0) return ""
-        val out = StringBuilder()
-        var escaped = false
-        for (i in quote + 1 until response.length) {
-            val ch = response[i]
-            if (escaped) {
-                out.append(when (ch) {
-                    'n' -> '\n'
-                    'r' -> '\r'
-                    't' -> '\t'
-                    '"' -> '"'
-                    '\\' -> '\\'
-                    else -> ch
-                })
-                escaped = false
-            } else if (ch == '\\') {
-                escaped = true
-            } else if (ch == '"') {
-                break
-            } else {
-                out.append(ch)
-            }
-        }
-        return out.toString()
     }
 
     private fun broadcastSubtitle(text: String) {
@@ -276,10 +225,14 @@ class AudioCaptureService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        utteranceChannel?.close()
+        utteranceChannel = null
+        runCatching { audioRecord?.stop() }
         captureThread?.interrupt()
         runCatching { audioRecord?.stop() }
         audioRecord?.release()
         audioRecord = null
+        serviceScope.cancel()
         mediaProjection?.stop()
         mediaProjection = null
         overlayController?.hide()
@@ -293,5 +246,6 @@ class AudioCaptureService : Service() {
     companion object {
         private const val TAG = "Sub7Live"
         private const val NOTIFICATION_ID = 0x13cf4ed
+        private const val SAMPLE_RATE = 44100
     }
 }
