@@ -23,6 +23,26 @@ class PipelineCoreTest {
     }
 
     @Test
+    fun transcriptDeduplicatorRemovesExactRepeatedSegment() {
+        assertEquals("", TranscriptDeduplicator.deduplicate("Hello there", "hello there"))
+    }
+
+    @Test
+    fun transcriptDeduplicatorReturnsOnlyNewTextAfterCharacterOverlap() {
+        assertEquals("world again", TranscriptDeduplicator.deduplicate("Hello world", "world again"))
+    }
+
+    @Test
+    fun transcriptDeduplicatorHandlesWordBoundaryOverlap() {
+        assertEquals("we should go", TranscriptDeduplicator.deduplicate("I think we should", "we should go"))
+    }
+
+    @Test
+    fun transcriptDeduplicatorDoesNotPrependPreviousSegment() {
+        assertEquals("A completely new sentence.", TranscriptDeduplicator.deduplicate("Previous sentence.", "A completely new sentence."))
+    }
+
+    @Test
     fun vadDoesNotEmitSilentAudio() {
         val segmenter = VoiceActivitySegmenter(44100)
         assertEquals(emptyList<ByteArray>(), segmenter.push(ByteArray(8192), 8192))
