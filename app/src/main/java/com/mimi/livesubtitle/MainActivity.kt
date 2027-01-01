@@ -6,136 +6,304 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Bundle
-import android.os.Environment
-import android.os.Handler
-import android.os.Looper
+import android.provider.Settings
+import android.view.Gravity
 import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.mimi.livesubtitle.data.SettingsStore
+import com.mimi.livesubtitle.data.UserSettings
 
 class MainActivity : AppCompatActivity() {
-
-    private lateinit var mediaProjectionManager: MediaProjectionManager
+    private lateinit var projectionManager: MediaProjectionManager
+    private val settingsStore by lazy { SettingsStore(this) }
     private var isCapturing = false
-    private val logFile: File by lazy {
-        val dir = File(Environment.getExternalStorageDirectory(), "Mimi")
-        dir.mkdirs()
-        val sdf = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
-        File(dir, "subtitle_${sdf.format(Date())}.txt")
-    }
-
-    private lateinit var btnStart: Button
-    private lateinit var tvStatus: TextView
-    private lateinit var tvSubtitle: TextView
+    private var pendingStartAfterOverlayPermission = false
+    private lateinit var startButton: Button
+    private lateinit var statusText: TextView
+    private lateinit var subtitleText: TextView
 
     private val subtitleReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val text = intent.getStringExtra("subtitle_text") ?: return
-            tvSubtitle.append(text + "\n")
-            appendToLogFile(text)
+            subtitleText.append(text + "\n")
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
-
-        mediaProjectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-
-        btnStart = findViewById(R.id.btn_start)
-        tvStatus = findViewById(R.id.tv_status)
-        tvSubtitle = findViewById(R.id.tv_subtitle)
-
-        btnStart.setOnClickListener {
-            if (isCapturing) {
-                stopCapture()
-            } else {
-                requestPermissionsAndStart()
-            }
-        }
-
+        projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        buildMainScreen()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO)
         }
     }
 
     override fun onStart() {
         super.onStart()
-        registerReceiver(subtitleReceiver, IntentFilter("com.mimi.livesubtitle.NEW_SUBTITLE"))
+        ContextCompat.registerReceiver(
+            this, subtitleReceiver, IntentFilter(ACTION_NEW_SUBTITLE),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     override fun onStop() {
+        runCatching { unregisterReceiver(subtitleReceiver) }
         super.onStop()
-        try {
-            unregisterReceiver(subtitleReceiver)
-        } catch (_: Exception) {}
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (pendingStartAfterOverlayPermission && Settings.canDrawOverlays(this)) {
+            pendingStartAfterOverlayPermission = false
+            requestProjectionPermission()
+        }
+    }
+
+    private fun buildMainScreen() {
+        val scroll = ScrollView(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(24))
+        }
+        scroll.addView(root)
+        setContentView(scroll)
+
+        root.addView(TextView(this).apply {
+            text = "Sub7-Live"
+            textSize = 25f
+            setTextColor(Color.WHITE)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+        })
+        root.addView(TextView(this).apply {
+            text = "หน้าต่างลอยเป็นพื้นที่แสดงคำบรรยายหลัก ปรับค่าจากหน้านี้หรือจากหน้าต่างลอยได้"
+            textSize = 13f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, dp(6), 0, dp(14))
+        })
+
+        startButton = Button(this).apply {
+            text = "เริ่มจับเสียงและแสดงหน้าต่างลอย"
+            setOnClickListener {
+                if (isCapturing) stopCapture() else requestPermissionsAndStart()
+            }
+        }
+        root.addView(startButton, matchWidth())
+
+        statusText = TextView(this).apply {
+            text = "สถานะ: ยังไม่เริ่ม"
+            textSize = 13f
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        root.addView(statusText)
+
+        val heading = sectionTitle("การตั้งค่าหน้าต่างลอย")
+        root.addView(heading)
+        val s = settingsStore.load()
+
+        addSlider(root, "ขนาดตัวอักษร", 12, 32, s.fontSizeSp.toInt(), { "$it sp" }) {
+            saveSettings { it.copy(fontSizeSp = it.toFloat()) }
+        }
+        addSlider(root, "ความทึบพื้นหลัง", 0, 95, (s.backgroundAlpha * 100).toInt(), { "$it%" }) {
+            saveSettings { it.copy(backgroundAlpha = it / 100f) }
+        }
+        addSlider(root, "ซ่อนแถบควบคุมอัตโนมัติ", 0, 15000, s.overlayAutoHideMs.toInt(), {
+            if (it == 0) "ไม่ซ่อน" else "${it / 1000.0} วินาที"
+        }) {
+            saveSettings { it.copy(overlayAutoHideMs = it.toLong()) }
+        }
+        addSwitch(root, "แสดงต้นฉบับคู่กับคำแปล", s.bilingual) { checked ->
+            saveSettings { it.copy(bilingual = checked) }
+        }
+        addSwitch(root, "เปิดเสียงอ่านคำแปล (เมื่อผู้ให้บริการรองรับ)", s.playTranslatedAudio) { checked ->
+            saveSettings { it.copy(playTranslatedAudio = checked) }
+        }
+        addSlider(root, "ระดับเสียงคำแปล", 0, 200, (s.translatedVolume * 100).toInt(), { "$it%" }) {
+            saveSettings { it.copy(translatedVolume = it / 100f) }
+        }
+
+        root.addView(sectionTitle("สีคำบรรยาย"))
+        addColorChoices(root, "สีตัวอักษร", listOf(Color.WHITE, Color.rgb(255,224,130), Color.rgb(128,216,255), Color.rgb(167,243,208), Color.rgb(249,168,212)), true)
+        addColorChoices(root, "สีพื้นหลัง", listOf(Color.BLACK, Color.rgb(12,16,24), Color.rgb(30,41,59), Color.rgb(15,23,42), Color.rgb(30,27,75)), false)
+
+        root.addView(sectionTitle("รูปแบบสำเร็จรูป"))
+        val presets = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        presets.addView(Button(this).apply {
+            text = "Compact"
+            setOnClickListener {
+                saveSettings { it.copy(fontSizeSp = 15f, backgroundAlpha = 0.52f, bilingual = false) }
+                Toast.makeText(this@MainActivity, "ใช้ Compact แล้ว", Toast.LENGTH_SHORT).show()
+                rebuildSettingsScreen()
+            }
+        }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        presets.addView(Button(this).apply {
+            text = "Readable"
+            setOnClickListener {
+                saveSettings { it.copy(fontSizeSp = 22f, backgroundAlpha = 0.78f, bilingual = true) }
+                Toast.makeText(this@MainActivity, "ใช้ Readable แล้ว", Toast.LENGTH_SHORT).show()
+                rebuildSettingsScreen()
+            }
+        }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        root.addView(presets)
+
+        root.addView(sectionTitle("ข้อความล่าสุด"))
+        subtitleText = TextView(this).apply {
+            text = "คำบรรยายจะแสดงในหน้าต่างลอยระหว่างจับเสียง"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setBackgroundColor(Color.rgb(24, 27, 34))
+        }
+        root.addView(subtitleText, matchWidth())
+    }
+
+    private fun rebuildSettingsScreen() {
+        buildMainScreen()
+    }
+
+    private fun sectionTitle(value: String) = TextView(this).apply {
+        text = value
+        textSize = 17f
+        setTextColor(Color.rgb(125, 177, 255))
+        setPadding(0, dp(18), 0, dp(8))
+        setTypeface(null, android.graphics.Typeface.BOLD)
+    }
+
+    private fun addSlider(
+        parent: LinearLayout,
+        label: String,
+        minValue: Int,
+        maxValue: Int,
+        initial: Int,
+        format: (Int) -> String,
+        onSave: (Int) -> Unit
+    ) {
+        val title = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f }
+        fun show(v: Int) { title.text = "$label: ${format(v)}" }
+        val bar = SeekBar(this).apply {
+            max = maxValue - minValue
+            progress = (initial - minValue).coerceIn(0, max)
+        }
+        show(initial.coerceIn(minValue, maxValue))
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) = show(progress + minValue)
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) { onSave(seekBar?.progress?.plus(minValue) ?: initial) }
+        })
+        parent.addView(title)
+        parent.addView(bar, matchWidth())
+    }
+
+    private fun addSwitch(parent: LinearLayout, label: String, initial: Boolean, onSave: (Boolean) -> Unit) {
+        parent.addView(Switch(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            isChecked = initial
+            setOnCheckedChangeListener { _, checked -> onSave(checked) }
+        }, matchWidth())
+    }
+
+    private fun addColorChoices(parent: LinearLayout, label: String, colors: List<Int>, textColor: Boolean) {
+        parent.addView(TextView(this).apply { text = label; setTextColor(Color.LTGRAY); textSize = 12f })
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        colors.forEach { color ->
+            row.addView(Button(this).apply {
+                text = "●"
+                setTextColor(color)
+                textSize = 20f
+                setOnClickListener {
+                    saveSettings {
+                        if (textColor) it.copy(overlayTextColor = color) else it.copy(overlayBackgroundColor = color)
+                    }
+                }
+            }, LinearLayout.LayoutParams(0, dp(44), 1f))
+        }
+        parent.addView(row, matchWidth())
+    }
+
+    private fun saveSettings(transform: (UserSettings) -> UserSettings) {
+        settingsStore.update(transform)
+        sendBroadcast(Intent(ACTION_SETTINGS_CHANGED).setPackage(packageName))
     }
 
     private fun requestPermissionsAndStart() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 1001)
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO)
             return
         }
-        val intent = mediaProjectionManager.createScreenCaptureIntent()
-        startActivityForResult(intent, 1002)
+        if (!Settings.canDrawOverlays(this)) {
+            pendingStartAfterOverlayPermission = true
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            Toast.makeText(this, "อนุญาตให้แสดงหน้าต่างลอย แล้วกลับมาที่แอป", Toast.LENGTH_LONG).show()
+            return
+        }
+        requestProjectionPermission()
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+    private fun requestProjectionPermission() {
+        startActivityForResult(projectionManager.createScreenCaptureIntent(), REQUEST_PROJECTION)
+    }
+
+    @Deprecated("Deprecated in Android API; kept for compatibility with the current project")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1002 && resultCode == RESULT_OK && data != null) {
-            startCapture(data)
-        } else {
-            Toast.makeText(this, getString(R.string.perm_projection_denied), Toast.LENGTH_SHORT).show()
+        if (requestCode == REQUEST_PROJECTION) {
+            if (resultCode == RESULT_OK && data != null) startCapture(data)
+            else Toast.makeText(this, "ไม่ได้รับสิทธิ์จับเสียงระบบ", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun startCapture(data: android.content.Intent) {
-        val serviceIntent = android.content.Intent(this, AudioCaptureService::class.java).apply {
+    private fun startCapture(data: Intent) {
+        val serviceIntent = Intent(this, AudioCaptureService::class.java).apply {
             putExtra("media_projection_data", data)
             putExtra("result_code", RESULT_OK)
-            putExtra("log_file_path", logFile.absolutePath)
+            putExtra("log_file_path", getLogFilePath())
             putExtra("gemini_api_key", "[GEMINI_API_KEY]")
         }
         ContextCompat.startForegroundService(this, serviceIntent)
         isCapturing = true
-        btnStart.text = getString(R.string.btn_stop)
-        tvStatus.text = getString(R.string.status_capturing)
-        tvStatus.setTextColor(ContextCompat.getColor(this, R.color.colorAccent))
-        tvSubtitle.text = ""
+        startButton.text = "หยุดจับเสียง"
+        statusText.text = "สถานะ: กำลังจับเสียง — หน้าต่างลอยควรปรากฏบนหน้าจอ"
+        subtitleText.text = ""
     }
 
     private fun stopCapture() {
-        val intent = android.content.Intent(this, AudioCaptureService::class.java)
-        stopService(intent)
+        stopService(Intent(this, AudioCaptureService::class.java))
         isCapturing = false
-        btnStart.text = getString(R.string.btn_start)
-        tvStatus.text = getString(R.string.status_stopped)
-        tvStatus.setTextColor(ContextCompat.getColor(this, R.color.colorPrimary))
+        startButton.text = "เริ่มจับเสียงและแสดงหน้าต่างลอย"
+        statusText.text = "สถานะ: หยุดแล้ว"
     }
 
-    private fun appendToLogFile(text: String) {
-        try {
-            java.io.FileWriter(logFile, true).use { it.append(text + "\n") }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+    private fun getLogFilePath(): String {
+        val dir = java.io.File(getExternalFilesDir(null), "Mimi").apply { mkdirs() }
+        return java.io.File(dir, "subtitle_${System.currentTimeMillis()}.txt").absolutePath
     }
+
+    private fun matchWidth() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1001 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "อนุญาตการเข้าถึงเสียงแล้ว", Toast.LENGTH_SHORT).show()
-        } else {
-            Toast.makeText(this, getString(R.string.perm_audio_denied), Toast.LENGTH_LONG).show()
+        if (requestCode == REQUEST_AUDIO && grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "ต้องอนุญาตไมโครโฟนเพื่อเริ่มจับเสียง", Toast.LENGTH_LONG).show()
         }
+    }
+
+    companion object {
+        private const val REQUEST_AUDIO = 1001
+        private const val REQUEST_PROJECTION = 1002
+        const val ACTION_NEW_SUBTITLE = "com.mimi.livesubtitle.NEW_SUBTITLE"
+        const val ACTION_SETTINGS_CHANGED = "com.mimi.livesubtitle.SETTINGS_CHANGED"
     }
 }
