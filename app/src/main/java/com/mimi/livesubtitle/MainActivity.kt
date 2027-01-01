@@ -126,12 +126,12 @@ class MainActivity : AppCompatActivity() {
         addSwitch(root, "แสดงต้นฉบับคู่กับคำแปล", s.bilingual) { checked ->
             saveSettings { it.copy(bilingual = checked) }
         }
-        addSwitch(root, "เปิดเสียงอ่านคำแปล (เมื่อผู้ให้บริการรองรับ)", s.playTranslatedAudio) { checked ->
-            saveSettings { it.copy(playTranslatedAudio = checked) }
-        }
-        addSlider(root, "ระดับเสียงคำแปล", 0, 200, (s.translatedVolume * 100).toInt(), { "$it%" }) {
-            saveSettings { it.copy(translatedVolume = it / 100f) }
-        }
+        root.addView(TextView(this).apply {
+            text = "หมายเหตุ: Repo รุ่นนี้ยังไม่มีผลลัพธ์เสียงอ่านคำแปล และยังไม่ได้ส่งข้อความต้นฉบับแยกจากคำแปล จึงยังไม่เปิดตัวเลือกเสียงอ่านและโหมดสองภาษาให้ใช้งานจริง"
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, dp(4), 0, dp(8))
+        })
 
         root.addView(sectionTitle("สีคำบรรยาย"))
         addColorChoices(root, "สีตัวอักษร", listOf(Color.WHITE, Color.rgb(255,224,130), Color.rgb(128,216,255), Color.rgb(167,243,208), Color.rgb(249,168,212)), true)
