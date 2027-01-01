@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.IBinder
@@ -14,6 +15,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 
 class OverlayService : Service() {
 
@@ -35,11 +37,9 @@ class OverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         showOverlay()
-        registerReceiver(
-            subtitleReceiver,
-            IntentFilter("com.mimi.livesubtitle.NEW_SUBTITLE"),
-            ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECEIVE_SUBTITLE) == android.content.pm.PackageManager.PERMISSION_GRANTED ? null : "จ.mimi.livesubtitle.permission.RECEIVE_SUBTITLE"
-        )
+        val filter = IntentFilter("com.mimi.livesubtitle.NEW_SUBTITLE")
+        val permission = if (ContextCompat.checkSelfPermission(this, "จ.mimi.livesubtitle.permission.RECEIVE_SUBTITLE") == PackageManager.PERMISSION_GRANTED) null else "จ.mimi.livesubtitle.permission.RECEIVE_SUBTITLE"
+        registerReceiver(subtitleReceiver, filter, permission, null)
         return android.app.Service.START_STICKY
     }
 
@@ -79,6 +79,4 @@ class OverlayService : Service() {
         overlayView = null
         subtitleTextView = null
     }
-
-    private fun ContextCompat() = this
 }
