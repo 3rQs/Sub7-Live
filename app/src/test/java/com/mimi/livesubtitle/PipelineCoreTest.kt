@@ -43,6 +43,17 @@ class PipelineCoreTest {
     }
 
     @Test
+    fun translationQuotaDelayParsesHoursMinutesAndSeconds() {
+        assertEquals(3_042_000L, GeminiClient.parseRetryDelayMs("retry in 50m42s"))
+        assertEquals(3_723_000L, GeminiClient.parseRetryDelayMs("retry in 1h2m3s"))
+    }
+
+    @Test
+    fun translationQuotaDelayUsesSafeDefaultWhenMissing() {
+        assertEquals(3_600_000L, GeminiClient.parseRetryDelayMs("quota exceeded"))
+    }
+
+    @Test
     fun vadDoesNotEmitSilentAudio() {
         val segmenter = VoiceActivitySegmenter(44100)
         assertEquals(emptyList<ByteArray>(), segmenter.push(ByteArray(8192), 8192))
