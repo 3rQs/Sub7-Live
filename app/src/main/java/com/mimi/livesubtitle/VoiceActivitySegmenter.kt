@@ -4,7 +4,11 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.sqrt
 
 /** Band-limits playback audio and segments speech-like intervals using an energy VAD. */
-internal class VoiceActivitySegmenter(private val sampleRate: Int) {
+internal class VoiceActivitySegmenter(
+    private val sampleRate: Int,
+    private val silenceThresholdMs: Double = 420.0,
+    private val maxUtteranceMs: Double = 6500.0
+) {
     private val utterance = ByteArrayOutputStream()
     private var speaking = false
     private var speechMs = 0.0
@@ -57,7 +61,7 @@ internal class VoiceActivitySegmenter(private val sampleRate: Int) {
             silenceMs = 0.0
         } else if (speaking) silenceMs += durationMs
         if (speaking) utterance.write(filtered)
-        if (speaking && (silenceMs >= 620.0 || speechMs + silenceMs >= 10_000.0)) {
+        if (speaking && (silenceMs >= silenceThresholdMs || speechMs + silenceMs >= maxUtteranceMs)) {
             return finish()?.let { listOf(it) } ?: emptyList()
         }
         return emptyList()

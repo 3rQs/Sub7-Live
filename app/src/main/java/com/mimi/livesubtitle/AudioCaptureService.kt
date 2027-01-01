@@ -34,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.sqrt
@@ -46,6 +47,7 @@ class AudioCaptureService : Service() {
     private var logFilePath: String? = null
     private var geminiApiKey: String? = null
     @Volatile private var translationPrompt: String = ""
+    @Volatile private var pipelineMode: com.mimi.livesubtitle.data.PipelineMode = com.mimi.livesubtitle.data.PipelineMode.BALANCED
     private val mainHandler = Handler(Looper.getMainLooper())
     private val settingsStore by lazy { SettingsStore(this) }
     private var overlayController: SubtitleOverlayController? = null
@@ -88,6 +90,7 @@ class AudioCaptureService : Service() {
         logFilePath = intent?.getStringExtra("log_file_path")
         geminiApiKey = intent?.getStringExtra("gemini_api_key")
         translationPrompt = intent?.getStringExtra("translation_prompt").orEmpty()
+        pipelineMode = runCatching { com.mimi.livesubtitle.data.PipelineMode.valueOf(intent?.getStringExtra("pipeline_mode") ?: "BALANCED") }.getOrDefault(com.mimi.livesubtitle.data.PipelineMode.BALANCED)
 
         publishStatus("STARTING", "กำลังเริ่ม MediaProjection Service")
         if (data == null || resultCode != android.app.Activity.RESULT_OK) {
@@ -161,7 +164,8 @@ class AudioCaptureService : Service() {
             return
         }
         publishStatus("AUDIO_INIT", "กำลังเตรียม AudioPlaybackCapture และ AudioRecord")
-        val channel = Channel<ByteArray>(capacity = 4)
+        // Keep only a short recent backlog; old utterances must not trail the video.
+        val channel = Channel<ByteArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         utteranceChannel = channel
         serviceScope.launch {
             for (pcm in channel) {
@@ -171,6 +175,28 @@ class AudioCaptureService : Service() {
                         "PIPELINE_PAUSED_QUOTA",
                         "TRANSLATION_QUOTA_COOLDOWN: พักการส่ง ASR/Translation ชั่วคราว เหลือ ${waitSeconds}s เพื่อไม่ให้เสียโควตาซ้ำ"
                     )
+                    continue
+                }
+                if (pipelineMode == com.mimi.livesubtitle.data.PipelineMode.FAST) {
+                    val directStartedAt = SystemClock.elapsedRealtime()
+                    publishStatus("PIPELINE_DIRECT_AUDIO", "DIRECT_AUDIO_RUNNING: ส่งเสียงเข้า Gemini เพื่อแปลไทยในคำขอเดียว")
+                    val direct = try {
+                        GeminiClient.translateAudioDirect(geminiApiKey.orEmpty(), pcm, SAMPLE_RATE, translationPrompt).trim()
+                    } catch (error: Exception) {
+                        publishStatus("DIRECT_AUDIO_ERROR", "DIRECT_AUDIO_FAILED: ${error.message ?: error.javaClass.simpleName}")
+                        Log.e(TAG, "Direct audio translation failed", error)
+                        ""
+                    }
+                    lastTranslationLatencyMs = SystemClock.elapsedRealtime() - directStartedAt
+                    if (direct.isNotBlank()) {
+                        val clean = direct.removePrefix("Thai:").removePrefix("ไทย:").trim()
+                        if (clean.isNotBlank()) {
+                            contextBuffer.add(clean)
+                            publishStatus("PIPELINE_OVERLAY", "DIRECT_AUDIO_OK: total=${lastTranslationLatencyMs}ms | ส่งคำบรรยายแล้ว")
+                            withContext(Dispatchers.Main) { broadcastSubtitle("[direct audio]", clean) }
+                            appendLog(clean)
+                        }
+                    }
                     continue
                 }
                 publishStatus("ASR_REQUEST", "ส่งเสียง ${pcm.size} bytes ไป Gemini Transcribe 1")
@@ -256,8 +282,14 @@ class AudioCaptureService : Service() {
         }
         isRunning = true
         publishStatus("AUDIO_RUNNING", "AudioRecord เริ่มแล้ว — รอเสียง Playback")
+        val vadSilenceMs = when (pipelineMode) {
+            com.mimi.livesubtitle.data.PipelineMode.FAST -> 320.0
+            com.mimi.livesubtitle.data.PipelineMode.ACCURATE -> 560.0
+            com.mimi.livesubtitle.data.PipelineMode.BALANCED -> 420.0
+        }
+        val vadMaxMs = if (pipelineMode == com.mimi.livesubtitle.data.PipelineMode.ACCURATE) 8500.0 else 6500.0
         captureThread = thread(name = "AudioCaptureThread", isDaemon = true) {
-            val segmenter = VoiceActivitySegmenter(SAMPLE_RATE)
+            val segmenter = VoiceActivitySegmenter(SAMPLE_RATE, vadSilenceMs, vadMaxMs)
             val buffer = ByteArray(maxOf(minBufferSize, 4096))
             var totalBytes = 0L
             var readChunks = 0L

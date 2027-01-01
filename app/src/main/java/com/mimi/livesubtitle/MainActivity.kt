@@ -12,10 +12,13 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.text.InputType
 import android.widget.LinearLayout
+import android.widget.RadioGroup
+import android.widget.RadioButton
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
@@ -400,6 +403,7 @@ class MainActivity : AppCompatActivity() {
             putExtra("log_file_path", getLogFilePath())
             putExtra("gemini_api_key", apiKey)
             putExtra("translation_prompt", settingsStore.load().translationPrompt)
+            putExtra("pipeline_mode", settingsStore.load().pipelineMode.name)
         }
         try {
             ContextCompat.startForegroundService(this, serviceIntent)

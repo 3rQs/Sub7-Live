@@ -19,6 +19,7 @@ class SettingsStore(context: Context) {
         overlayTextColor = prefs.getInt("overlayTextColor", android.graphics.Color.WHITE),
         overlayBackgroundColor = prefs.getInt("overlayBackgroundColor", android.graphics.Color.rgb(12, 16, 24)),
         translationPrompt = prefs.getString("translationPrompt", "").orEmpty(),
+        pipelineMode = runCatching { PipelineMode.valueOf(prefs.getString("pipelineMode", "BALANCED") ?: "BALANCED") }.getOrDefault(PipelineMode.BALANCED),
     )
 
     @Synchronized
@@ -38,6 +39,7 @@ class SettingsStore(context: Context) {
             .putInt("overlayTextColor", value.overlayTextColor)
             .putInt("overlayBackgroundColor", value.overlayBackgroundColor)
             .putString("translationPrompt", value.translationPrompt.take(4000))
+            .putString("pipelineMode", value.pipelineMode.name)
             .apply()
         return value
     }

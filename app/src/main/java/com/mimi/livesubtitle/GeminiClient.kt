@@ -64,6 +64,32 @@ object GeminiClient {
             result.ifBlank { throw IllegalStateException("ASR returned an empty transcript") }
         }
 
+    suspend fun translateAudioDirect(
+        apiKey: String,
+        pcm: ByteArray,
+        sampleRate: Int,
+        customPrompt: String = ""
+    ): String = withContext(Dispatchers.IO) {
+        require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
+        require(pcm.isNotEmpty()) { "Audio segment is empty" }
+        val instruction = buildString {
+            append("Listen to the supplied audio. Identify the spoken language automatically and translate all audible speech into natural, accurate Thai. ")
+            append("Return only the Thai translation. Do not transcribe the source, add explanations, or invent missing speech. ")
+            if (customPrompt.isNotBlank()) append("Additional translation instructions: ").append(customPrompt.take(2000))
+        }
+        val audio = JSONObject()
+            .put("type", "audio")
+            .put("mime_type", "audio/wav")
+            .put("data", Base64.encodeToString(pcmToWav(pcm, sampleRate), Base64.NO_WRAP))
+        val payload = JSONObject()
+            .put("model", "gemini-3.8-flash")
+            .put("input", JSONArray()
+                .put(audio)
+                .put(JSONObject().put("type", "text").put("text", instruction)))
+            .put("generation_config", JSONObject().put("temperature", 0.2))
+        postInteraction(apiKey, payload, "DIRECT_AUDIO_TRANSLATION", "gemini-3.8-flash")
+    }
+
     suspend fun translateText(
         apiKey: String,
         transcript: String,
