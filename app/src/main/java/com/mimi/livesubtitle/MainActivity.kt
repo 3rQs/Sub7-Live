@@ -37,11 +37,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var startButton: Button
     private lateinit var statusText: TextView
     private lateinit var subtitleText: TextView
+    private lateinit var runtimeLog: TextView
 
     private val subtitleReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            val text = intent.getStringExtra("subtitle_text") ?: return
-            subtitleText.append(text + "\n")
+            when (intent.action) {
+                ACTION_NEW_SUBTITLE -> {
+                    val text = intent.getStringExtra("subtitle_text") ?: return
+                    subtitleText.append(text + "\n")
+                }
+                ACTION_RUNTIME_STATUS -> {
+                    val state = intent.getStringExtra("status") ?: "UNKNOWN"
+                    val detail = intent.getStringExtra("detail").orEmpty()
+                    statusText.text = "สถานะ: $state" + if (detail.isBlank()) "" else "\n$detail"
+                    if (state == "STOPPED" || state == "ERROR") {
+                        isCapturing = false
+                        startButton.text = "เริ่มจับเสียงและแสดงหน้าต่างลอย"
+                    }
+                    runtimeLog.append(state + "  " + detail + "\n")
+                }
+            }
         }
     }
 
@@ -111,6 +126,17 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(10), 0, dp(10))
         }
         root.addView(statusText)
+
+        root.addView(sectionTitle("สถานะระบบ / Runtime Diagnostics"))
+        runtimeLog = TextView(this).apply {
+            text = "ยังไม่มี Event จาก Service"
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setBackgroundColor(Color.rgb(24, 27, 34))
+            setTextIsSelectable(true)
+        }
+        root.addView(runtimeLog, matchWidth())
 
         root.addView(sectionTitle("Google Gemini API Key"))
         val apiKeyInput = EditText(this).apply {
@@ -299,11 +325,19 @@ class MainActivity : AppCompatActivity() {
             putExtra("log_file_path", getLogFilePath())
             putExtra("gemini_api_key", apiKey)
         }
-        ContextCompat.startForegroundService(this, serviceIntent)
-        isCapturing = true
-        startButton.text = "หยุดจับเสียง"
-        statusText.text = "สถานะ: กำลังจับเสียง — หน้าต่างลอยควรปรากฏบนหน้าจอ"
-        subtitleText.text = ""
+        try {
+            ContextCompat.startForegroundService(this, serviceIntent)
+            isCapturing = true
+            startButton.text = "หยุดจับเสียง"
+            statusText.text = "สถานะ: ส่งคำสั่งเริ่ม Service แล้ว — รอผล..."
+            runtimeLog.text = "ส่งคำสั่งเริ่ม Service\nรอ Runtime Event..."
+            subtitleText.text = ""
+        } catch (error: Exception) {
+            isCapturing = false
+            startButton.text = "เริ่มจับเสียงและแสดงหน้าต่างลอย"
+            statusText.text = "สถานะ: ERROR — เริ่ม Service ไม่สำเร็จ"
+            runtimeLog.text = error.stackTraceToString()
+        }
     }
 
     private fun stopCapture() {
@@ -333,5 +367,6 @@ class MainActivity : AppCompatActivity() {
         private const val REQUEST_PROJECTION = 1002
         const val ACTION_NEW_SUBTITLE = "com.mimi.livesubtitle.NEW_SUBTITLE"
         const val ACTION_SETTINGS_CHANGED = "com.mimi.livesubtitle.SETTINGS_CHANGED"
+        const val ACTION_RUNTIME_STATUS = "com.mimi.livesubtitle.RUNTIME_STATUS"
     }
 }
