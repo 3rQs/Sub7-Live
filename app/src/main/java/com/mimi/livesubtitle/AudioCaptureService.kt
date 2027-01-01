@@ -197,7 +197,7 @@ class AudioCaptureService : Service() {
         serviceScope.launch {
             try {
                 withContext(Dispatchers.IO) { liveClient.connect() }
-                for (pcm in channel) withContext(Dispatchers.IO) { liveClient.sendPcm44100(pcm) }
+                for (pcm in channel) withContext(Dispatchers.IO) { liveClient.sendPcm16000(pcm) }
             } catch (error: Exception) {
                 publishStatus("LIVE_PIPELINE_ERROR", error.message ?: error.javaClass.simpleName)
                 Log.e(TAG, "Live translation pipeline failed", error)
@@ -415,6 +415,6 @@ class AudioCaptureService : Service() {
     companion object {
         private const val TAG = "Sub7Live"
         private const val NOTIFICATION_ID = 0x13cf4ed
-        private const val SAMPLE_RATE = 44100
+        private const val SAMPLE_RATE = 16000
     }
 }
