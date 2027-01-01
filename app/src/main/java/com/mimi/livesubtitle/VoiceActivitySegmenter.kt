@@ -41,7 +41,7 @@ internal class VoiceActivitySegmenter(private val sampleRate: Int) {
         val rms = sqrt(sumSquares / samples.coerceAtLeast(1))
         val zcr = crossings.toDouble() / samples.coerceAtLeast(1)
         val durationMs = samples * 1000.0 / sampleRate
-        val speechLike = rms >= maxOf(360.0, noiseFloor * 2.4) && zcr in 0.008..0.38
+        val speechLike = rms >= maxOf(320.0, noiseFloor * 2.2) && zcr in 0.008..0.38
         if (!speaking && !speechLike) {
             noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(40.0, 700.0)
             return emptyList()
@@ -57,7 +57,7 @@ internal class VoiceActivitySegmenter(private val sampleRate: Int) {
             silenceMs = 0.0
         } else if (speaking) silenceMs += durationMs
         if (speaking) utterance.write(filtered)
-        if (speaking && (silenceMs >= 480.0 || speechMs + silenceMs >= 8_000.0)) {
+        if (speaking && (silenceMs >= 620.0 || speechMs + silenceMs >= 10_000.0)) {
             return finish()?.let { listOf(it) } ?: emptyList()
         }
         return emptyList()
@@ -66,7 +66,7 @@ internal class VoiceActivitySegmenter(private val sampleRate: Int) {
     fun flush(): ByteArray? = finish()
 
     private fun finish(): ByteArray? {
-        val result = if (speaking && speechMs >= 280.0) utterance.toByteArray() else null
+        val result = if (speaking && speechMs >= 240.0) utterance.toByteArray() else null
         utterance.reset()
         speaking = false
         speechMs = 0.0
