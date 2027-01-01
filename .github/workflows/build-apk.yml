@@ -2,7 +2,7 @@ name: Build and Verify APKs
 
 on:
   push:
-    branches: [ main, feature/floating-subtitle-main ]
+    branches: [ main, feature/floating-subtitle-main, feature/live-translation-pipeline ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:

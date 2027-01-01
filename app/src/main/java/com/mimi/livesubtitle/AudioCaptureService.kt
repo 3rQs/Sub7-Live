@@ -59,7 +59,6 @@ class AudioCaptureService : Service() {
     private var lastTranslationLatencyMs = 0L
     private var lastAudioRms = 0.0
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var utteranceChannel: Channel<ByteArray>? = null
     private var liveAudioChannel: Channel<ByteArray>? = null
     private var liveTranslationClient: GeminiLiveTranslationClient? = null
     private val liveTurnText = StringBuilder()
@@ -202,114 +201,6 @@ class AudioCaptureService : Service() {
             } catch (error: Exception) {
                 publishStatus("LIVE_PIPELINE_ERROR", error.message ?: error.javaClass.simpleName)
                 Log.e(TAG, "Live translation pipeline failed", error)
-            }
-        }
-        val channelUnused = Channel<ByteArray>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        utteranceChannel = channelUnused
-        serviceScope.launch {
-            for (pcm in channelUnused) {
-                if (GeminiClient.isTranslationCoolingDown()) {
-                    val waitSeconds = GeminiClient.translationCooldownRemainingMs() / 1000L
-                    publishStatus(
-                        "PIPELINE_PAUSED_QUOTA",
-                        "TRANSLATION_QUOTA_COOLDOWN: พักการส่ง ASR/Translation ชั่วคราว เหลือ ${waitSeconds}s เพื่อไม่ให้เสียโควตาซ้ำ"
-                    )
-                    continue
-                }
-                if (pipelineMode == com.mimi.livesubtitle.data.PipelineMode.FAST) {
-                    val directStartedAt = SystemClock.elapsedRealtime()
-                    publishStatus("PIPELINE_DIRECT_AUDIO", "DIRECT_AUDIO_RUNNING: ส่งเสียงเข้า Gemini เพื่อแปลไทยในคำขอเดียว")
-                    val direct = try {
-                        GeminiClient.translateAudioDirect(geminiApiKey.orEmpty(), pcm, SAMPLE_RATE, translationPrompt).trim()
-                    } catch (error: Exception) {
-                        publishStatus("DIRECT_AUDIO_ERROR", "DIRECT_AUDIO_FAILED: ${error.message ?: error.javaClass.simpleName}")
-                        Log.e(TAG, "Direct audio translation failed", error)
-                        ""
-                    }
-                    lastTranslationLatencyMs = SystemClock.elapsedRealtime() - directStartedAt
-                    if (direct.isNotBlank()) {
-                        val clean = direct.removePrefix("Thai:").removePrefix("ไทย:").trim()
-                        if (clean.isNotBlank()) {
-                            contextBuffer.add(clean)
-                            publishStatus("PIPELINE_OVERLAY", "DIRECT_AUDIO_OK: total=${lastTranslationLatencyMs}ms | ส่งคำบรรยายแล้ว")
-                            withContext(Dispatchers.Main) { broadcastSubtitle("[direct audio]", clean) }
-                            appendLog(clean)
-                        }
-                    }
-                    continue
-                }
-                publishStatus("ASR_REQUEST", "ส่งเสียง ${pcm.size} bytes ไป Gemini Transcribe 1")
-                publishStatus("PIPELINE_ASR", "ASR_RUNNING: ส่งเสียง ${pcm.size} bytes ไป Gemini Transcribe 1")
-                val asrStartedAt = SystemClock.elapsedRealtime()
-                val rawTranscript = try {
-                    GeminiClient.transcribeAudio(geminiApiKey.orEmpty(), pcm, SAMPLE_RATE).trim()
-                } catch (error: Exception) {
-                    publishStatus("ASR_ERROR", "ASR_REQUEST_FAILED: ${error.message ?: error.javaClass.simpleName}")
-                    Log.e(TAG, "ASR request failed", error)
-                    ""
-                }
-                lastAsrLatencyMs = SystemClock.elapsedRealtime() - asrStartedAt
-                if (rawTranscript.isBlank()) continue
-                val transcript = TranscriptDeduplicator.deduplicate(lastAcceptedTranscript, rawTranscript)
-                if (transcript.isBlank() || transcript == lastAcceptedTranscript) {
-                    publishStatus("ASR_DUPLICATE", "ASR_DUPLICATE_SUPPRESSED: transcript ซ้ำกับช่วงก่อนหน้า")
-                    continue
-                }
-                lastAcceptedTranscript = transcript.takeLast(240)
-                publishStatus("PIPELINE_CONTEXT", "ASR_OK: ${lastAsrLatencyMs}ms | ${transcript.length} ตัวอักษร | เตรียม context 3 turns")
-
-                if (pipelineMode == com.mimi.livesubtitle.data.PipelineMode.STREAMING) {
-                    val streamStartedAt = SystemClock.elapsedRealtime()
-                    publishStatus("PIPELINE_STREAMING", "STREAM_TRANSLATION_RUNNING: ASR เสร็จแล้ว กำลังรับคำแปลแบบข้อความไหล")
-                    val streamed = try {
-                        GeminiClient.streamTranslateText(
-                            geminiApiKey.orEmpty(), transcript, contextBuffer.snapshot(), translationPrompt
-                        ) { partial ->
-                            withContext(Dispatchers.Main) { previewSubtitle(transcript, partial) }
-                        }.trim()
-                    } catch (error: Exception) {
-                        publishStatus("STREAM_TRANSLATION_ERROR", "STREAM_TRANSLATION_FAILED: ${error.message ?: error.javaClass.simpleName}")
-                        Log.e(TAG, "Streaming Thai translation failed", error)
-                        ""
-                    }
-                    lastTranslationLatencyMs = SystemClock.elapsedRealtime() - streamStartedAt
-                    if (streamed.isNotBlank()) {
-                        val clean = streamed.removePrefix("Thai:").removePrefix("ไทย:").trim()
-                        if (clean.isNotBlank()) {
-                            contextBuffer.add(clean)
-                            publishStatus("PIPELINE_OVERLAY", "STREAM_TRANSLATION_OK: ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms")
-                            withContext(Dispatchers.Main) { broadcastSubtitle(transcript, clean) }
-                            appendLog(clean)
-                        }
-                    }
-                    continue
-                }
-                publishStatus("PIPELINE_TRANSLATION", "TRANSLATION_RUNNING: ส่งข้อความไป Gemini 3.8 Flash")
-                val translationStartedAt = SystemClock.elapsedRealtime()
-                val translated = try {
-                    GeminiClient.translateText(
-                        geminiApiKey.orEmpty(), transcript, contextBuffer.snapshot(), translationPrompt
-                    ).trim()
-                } catch (error: Exception) {
-                    val status = if (error is GeminiClient.TranslationQuotaException) {
-                        "TRANSLATION_QUOTA_EXCEEDED"
-                    } else {
-                        "TRANSLATION_ERROR"
-                    }
-                    publishStatus(status, "TRANSLATION_REQUEST_FAILED: ${error.message ?: error.javaClass.simpleName}")
-                    Log.e(TAG, "Thai translation request failed", error)
-                    ""
-                }
-                lastTranslationLatencyMs = SystemClock.elapsedRealtime() - translationStartedAt
-                if (translated.isNotBlank()) {
-                    val clean = translated.removePrefix("Thai:").removePrefix("ไทย:").trim()
-                    if (clean.isNotBlank()) {
-                        contextBuffer.add(clean)
-                        publishStatus("PIPELINE_OVERLAY", "TRANSLATION_OK: ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms | ส่งคำบรรยายแล้ว")
-                        withContext(Dispatchers.Main) { broadcastSubtitle(transcript, clean) }
-                        appendLog(clean)
-                    }
-                }
             }
         }
         val config = AudioPlaybackCaptureConfiguration.Builder(projection)
@@ -503,8 +394,6 @@ class AudioCaptureService : Service() {
     override fun onDestroy() {
         publishStatus("STOPPED", "AudioCaptureService หยุดทำงาน")
         isRunning = false
-        utteranceChannel?.close()
-        utteranceChannel = null
         liveAudioChannel?.close()
         liveAudioChannel = null
         runCatching { liveTranslationClient?.close() }
