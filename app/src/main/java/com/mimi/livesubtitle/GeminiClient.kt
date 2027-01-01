@@ -3,6 +3,8 @@ package com.mimi.livesubtitle
 import android.content.Context
 import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -29,10 +31,18 @@ object GeminiClient {
         .build()
 
     /**
-     * ส่งเสียง PCM ไป Gemini และคืนข้อความที่แปลแล้ว
-     * ต้องเรียก SecureApiKeyStore.init(context) ก่อนใช้งานครั้งแรก
+     * ส่งเสียง PCM ไป Gemini (แบบ blocking) เหมาะสำหรับเรียกจาก Thread ธรรมดา
      */
     fun sendAudio(context: Context, pcm: ByteArray, sampleRate: Int): String? {
+        return withContext(Dispatchers.IO) {
+            sendAudioSuspend(context, pcm, sampleRate)
+        }
+    }
+
+    /**
+     * ส่งเสียง PCM ไป Gemini (แบบ suspend) เหมาะสำหรับเรียกจาก Coroutine
+     */
+    suspend fun sendAudioSuspend(context: Context, pcm: ByteArray, sampleRate: Int): String? {
         val apiKey = SecureApiKeyStore.getApiKey() ?: run {
             Log.e("Sub7Live", "Gemini API key not found in secure storage")
             return null
