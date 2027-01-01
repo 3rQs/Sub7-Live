@@ -35,6 +35,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.sqrt
 
 class AudioCaptureService : Service() {
     private var mediaProjection: MediaProjection? = null
@@ -149,7 +150,7 @@ class AudioCaptureService : Service() {
             return
         }
         publishStatus("AUDIO_INIT", "กำลังเตรียม AudioPlaybackCapture และ AudioRecord")
-        val channel = Channel<ByteArray>(capacity = 2)
+        val channel = Channel<ByteArray>(capacity = 4)
         utteranceChannel = channel
         serviceScope.launch {
             for (pcm in channel) {
@@ -212,13 +213,52 @@ class AudioCaptureService : Service() {
         captureThread = thread(name = "AudioCaptureThread", isDaemon = true) {
             val segmenter = VoiceActivitySegmenter(SAMPLE_RATE)
             val buffer = ByteArray(maxOf(minBufferSize, 4096))
+            var totalBytes = 0L
+            var readChunks = 0L
+            var silentChunks = 0L
+            var vadSegments = 0L
+            var droppedUtterances = 0L
+            var rmsSum = 0.0
+            var lastMetricsAt = System.currentTimeMillis()
             try {
                 while (isRunning && !Thread.currentThread().isInterrupted) {
                     val read = recorder.read(buffer, 0, buffer.size)
                     if (read > 0) {
+                        totalBytes += read
+                        readChunks++
+                        var sumSquares = 0.0
+                        var samples = 0
+                        var offset = 0
+                        while (offset + 1 < read) {
+                            val sample = ((buffer[offset].toInt() and 0xff) or
+                                (buffer[offset + 1].toInt() shl 8)).toShort().toDouble()
+                            sumSquares += sample * sample
+                            samples++
+                            offset += 2
+                        }
+                        val rms = if (samples > 0) sqrt(sumSquares / samples) else 0.0
+                        rmsSum += rms
+                        if (rms < 40.0) silentChunks++
+
                         segmenter.push(buffer, read).forEach { utterance ->
-                            publishStatus("VAD_SPEECH", "VAD พบช่วงเสียงพูด " + utterance.size + " bytes")
-                            if (channel.trySend(utterance).isFailure) Log.w(TAG, "Translation queue full; utterance dropped")
+                            vadSegments++
+                            publishStatus("VAD_SPEECH", "VAD พบช่วงเสียงพูด ${utterance.size} bytes")
+                            if (channel.trySend(utterance).isFailure) {
+                                droppedUtterances++
+                                Log.w(TAG, "Translation queue full; utterance dropped (total=$droppedUtterances)")
+                            }
+                        }
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastMetricsAt >= 5_000L) {
+                            val averageRms = if (readChunks > 0) rmsSum / readChunks else 0.0
+                            publishStatus(
+                                "AUDIO_METRICS",
+                                "รับข้อมูล ${totalBytes / 1024} KB | chunks=$readChunks | " +
+                                    "RMS เฉลี่ย=${averageRms.toInt()} | silent=$silentChunks | " +
+                                    "VAD=$vadSegments | queue_drop=$droppedUtterances"
+                            )
+                            lastMetricsAt = now
                         }
                     } else if (read < 0) {
                         publishStatus("ERROR", "AudioRecord.read failed: $read")
@@ -226,11 +266,21 @@ class AudioCaptureService : Service() {
                         break
                     }
                 }
-                segmenter.flush()?.let { channel.trySend(it) }
+                segmenter.flush()?.let { finalUtterance ->
+                    if (channel.trySend(finalUtterance).isFailure) {
+                        droppedUtterances++
+                        publishStatus("AUDIO_QUEUE_DROP", "ทิ้งช่วงเสียงสุดท้ายเพราะคิวเต็ม; รวม $droppedUtterances ครั้ง")
+                    }
+                }
             } catch (error: Exception) {
                 publishStatus("ERROR", "Audio capture: " + (error.message ?: error.javaClass.simpleName))
                 Log.e(TAG, "Audio capture loop failed", error)
             } finally {
+                publishStatus(
+                    "AUDIO_SUMMARY",
+                    "สิ้นสุดการจับเสียง: ${totalBytes / 1024} KB | chunks=$readChunks | " +
+                        "silent=$silentChunks | VAD=$vadSegments | queue_drop=$droppedUtterances"
+                )
                 runCatching { recorder.stop() }
                 recorder.release()
                 if (audioRecord === recorder) audioRecord = null
