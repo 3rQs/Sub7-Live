@@ -154,7 +154,7 @@ object GeminiClient {
                 if (piece.isBlank()) return
                 output.append(piece)
                 val current = output.toString()
-                if (current.length - lastPublishedLength >= 8 || current.lastOrNull() in listOf('。','！','？','!','?','.')) {
+                if (current.length - lastPublishedLength >= 8 || current.lastOrNull()?.let { it in listOf('。','！','？','!','?','.') } == true) {
                     lastPublishedLength = current.length
                     onPartial(current)
                 }
