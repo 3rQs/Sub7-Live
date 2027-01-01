@@ -83,13 +83,28 @@ class AudioCaptureService : Service() {
             return START_NOT_STICKY
         }
 
-        val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = manager.getMediaProjection(resultCode, data)
-        startForeground(NOTIFICATION_ID, buildNotification("Sub7-Live Subtitle", "กำลังจับเสียงระบบ..."))
-        if (mediaProjection != null) {
-            showOverlay()
-            startAudioCapture()
-        } else {
+        // Android 14+ requires the service to enter the mediaProjection foreground
+        // state before the app obtains the MediaProjection instance.
+        startForeground(
+            NOTIFICATION_ID,
+            buildNotification("Sub7-Live Subtitle", "กำลังจับเสียงระบบ..."),
+            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        )
+
+        try {
+            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection = manager.getMediaProjection(resultCode, data)
+            if (mediaProjection != null) {
+                showOverlay()
+                startAudioCapture()
+            } else {
+                Log.e(TAG, "MediaProjection was not created")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+            }
+        } catch (error: SecurityException) {
+            Log.e(TAG, "MediaProjection permission or foreground service type rejected", error)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
         }
         return START_NOT_STICKY
