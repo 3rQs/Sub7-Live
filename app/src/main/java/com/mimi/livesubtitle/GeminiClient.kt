@@ -1,5 +1,7 @@
 package com.mimi.livesubtitle
 
+import java.net.HttpURLConnection
+
 /**
  * คลาสช่วยเรียก Google Gemini API (ไว้ใช้หากต้องการแยกเป็นส่วนกลาง)
  * ปัจจุบัน AudioCaptureService เรียก Gemini โดยตรงแล้ว
