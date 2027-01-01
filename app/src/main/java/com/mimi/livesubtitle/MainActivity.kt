@@ -140,6 +140,10 @@ class MainActivity : AppCompatActivity() {
             setTextIsSelectable(true)
         }
         root.addView(runtimeLog, matchWidth())
+        root.addView(Button(this).apply {
+            text = "Export Runtime Log"
+            setOnClickListener { exportRuntimeLog() }
+        }, matchWidth())
         restoreRuntimeDiagnostics()
 
         root.addView(sectionTitle("Google Gemini API Key"))
@@ -219,6 +223,25 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.rgb(24, 27, 34))
         }
         root.addView(subtitleText, matchWidth())
+    }
+
+    private var pendingExportText: String = ""
+
+    private fun exportRuntimeLog() {
+        val prefs = getSharedPreferences("runtime_diagnostics", MODE_PRIVATE)
+        pendingExportText = buildString {
+            appendLine("Sub7-Live Runtime Diagnostics")
+            appendLine("Last status: " + prefs.getString("last_status", "UNKNOWN"))
+            appendLine("Last detail: " + prefs.getString("last_detail", ""))
+            appendLine()
+            append(prefs.getString("history", "").orEmpty())
+        }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TITLE, "sub7-live-runtime-log.txt")
+        }
+        startActivityForResult(intent, REQUEST_EXPORT_LOG)
     }
 
     private fun restoreRuntimeDiagnostics() {
@@ -322,6 +345,16 @@ class MainActivity : AppCompatActivity() {
     @Deprecated("Deprecated in Android API; kept for compatibility with the current project")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_EXPORT_LOG && resultCode == RESULT_OK && data?.data != null) {
+            runCatching {
+                contentResolver.openOutputStream(data.data!!)?.bufferedWriter()?.use { it.write(pendingExportText) }
+                    ?: error("Cannot open destination for log export")
+                Toast.makeText(this, "Export Log สำเร็จ", Toast.LENGTH_LONG).show()
+            }.onFailure { error ->
+                Toast.makeText(this, "EXPORT_WRITE_FAILED: " + error.message, Toast.LENGTH_LONG).show()
+            }
+            pendingExportText = ""
+        }
         if (requestCode == REQUEST_PROJECTION) {
             if (resultCode == RESULT_OK && data != null) startCapture(data)
             else Toast.makeText(this, "ไม่ได้รับสิทธิ์จับเสียงระบบ", Toast.LENGTH_SHORT).show()
@@ -380,6 +413,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val REQUEST_AUDIO = 1001
         private const val REQUEST_PROJECTION = 1002
+        private const val REQUEST_EXPORT_LOG = 1003
         const val ACTION_NEW_SUBTITLE = "com.mimi.livesubtitle.NEW_SUBTITLE"
         const val ACTION_SETTINGS_CHANGED = "com.mimi.livesubtitle.SETTINGS_CHANGED"
         const val ACTION_RUNTIME_STATUS = "com.mimi.livesubtitle.RUNTIME_STATUS"
