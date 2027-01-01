@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType
 import okhttp3.OkHttpClient
@@ -33,7 +34,7 @@ object GeminiClient {
      * ส่งเสียง PCM ไป Gemini (แบบ blocking) เหมาะสำหรับเรียกจาก Thread ธรรมดา
      */
     fun sendAudio(context: Context, pcm: ByteArray, sampleRate: Int): String? {
-        return withContext(Dispatchers.IO) {
+        return runBlocking {
             sendAudioSuspend(context, pcm, sampleRate)
         }
     }
