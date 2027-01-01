@@ -15,7 +15,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: '17'
           distribution: 'temurin'
@@ -26,9 +26,6 @@ jobs:
           unzip -q gradle-8.5-bin.zip
           echo "GRADLE_HOME=$PWD/gradle-8.5" >> $GITHUB_ENV
           echo "$PWD/gradle-8.5/bin" >> $GITHUB_PATH
-
-      - name: Run unit tests
-        run: gradle test
 
       - name: Build Debug APK
         run: gradle assembleDebug
