@@ -12,15 +12,10 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.util.Base64
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import java.io.File
 import java.io.FileWriter
-import java.net.HttpURLConnection
-import java.net.URL
-import kotlin.concurrent.thread
 
 class AudioCaptureService : Service() {
 
@@ -29,17 +24,23 @@ class AudioCaptureService : Service() {
     private var captureThread: Thread? = null
     private var isRunning = false
     private var logFilePath: String? = null
-    private var geminiApiKey: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val resultCode = intent?.getIntExtra("result_code", android.app.Activity.RESULT_CANCELED) ?: android.app.Activity.RESULT_CANCELED
         val data = intent?.getParcelableExtra<Intent>("media_projection_data")
         logFilePath = intent?.getStringExtra("log_file_path")
-        geminiApiKey = intent?.getStringExtra("gemini_api_key")
 
         val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         mediaProjection = manager.getMediaProjection(resultCode, data)
+
+        // ฟังกรณีระบบหยุดการแชร์สื่อ (เช่น ผู้ใช้กดหยุดจากแถบสถานะ หรือมีสายเรียกเข้า)
+        mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                Log.i("Sub7Live", "MediaProjection stopped by system")
+                stopSelf()
+            }
+        }, null)
 
         startForeground(1, buildNotification("Sub7-Live Subtitle", "กำลังจับเสียงระบบ..."))
 
@@ -71,13 +72,15 @@ class AudioCaptureService : Service() {
 
         audioRecord!!.startRecording()
 
-        captureThread = thread(name = "AudioCaptureThread", isDaemon = true) {
+        captureThread = kotlin.concurrent.thread(name = "AudioCaptureThread", isDaemon = true) {
             val buffer = ByteArray(minBufferSize * 2)
             while (isRunning && audioRecord != null) {
                 val read = audioRecord!!.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     val pcmData = java.util.Arrays.copyOf(buffer, read)
-                    sendAudioToGemini(pcmData, sampleRate)
+                    GeminiClient.sendAudio(pcmData, sampleRate) ?: run {
+                        Log.w("Sub7Live", "Gemini returned empty result")
+                    }
                 }
             }
             audioRecord!!.stop()
@@ -85,71 +88,10 @@ class AudioCaptureService : Service() {
         }
     }
 
-    private fun sendAudioToGemini(pcm: ByteArray, sampleRate: Int) {
-        if (geminiApiKey == null || geminiApiKey == "[GEMINI_API_KEY]") {
-            Log.e("Sub7Live", "Gemini API key not set")
-            return
-        }
-
-        val base64Audio = Base64.encodeToString(pcm, Base64.NO_WRAP)
-        val json = """
-        {
-          "contents": [{
-            "parts": [{
-              "inline_data": {
-                "mime_type": "audio/pcm",
-                "data": "$base64Audio"
-              }
-            },
-            {
-              "text": "แปลงเสียงนี้เป็นข้อความภาษาไทย และถ้าเป็นภาษาอื่นให้แปลเป็นภาษาไทย แสดงเฉพาะข้อความที่แปลแล้วเท่านั้น ห้ามมีคำอธิบายเพิ่ม"
-            }]
-          }]
-        }
-        """
-
-        thread(name = "GeminiSender", isDaemon = true) {
-            try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash-latest:generateContent?key=$geminiApiKey")
-                val connection = url.openConnection() as HttpURLConnection
-                connection.requestMethod = "POST"
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json")
-                connection.connectTimeout = 10000
-                connection.readTimeout = 15000
-                connection.outputStream.use { it.write(json.toByteArray()) }
-
-                val responseCode = connection.responseCode
-                if (responseCode == 200) {
-                    val response = connection.inputStream.bufferedReader().readText()
-                    val text = extractTextFromGeminiResponse(response)
-                    if (text.isNotEmpty()) {
-                        mainHandler.post {
-                            broadcastSubtitle(text)
-                        }
-                        appendLog(text)
-                    }
-                } else {
-                    Log.e("Sub7Live", "Gemini error: $responseCode")
-                }
-            } catch (e: Exception) {
-                Log.e("Sub7Live", "Gemini request failed", e)
-            }
-        }
-    }
-
-    private fun extractTextFromGeminiResponse(response: String): String {
-        val start = response.indexOf("\"text\":\"")
-        if (start == -1) return ""
-        val textStart = start + "\"text\":\".length"
-        val end = response.indexOf('"', textStart)
-        return if (end == -1) response.substring(textStart) else response.substring(textStart, end)
-    }
-
     private fun broadcastSubtitle(text: String) {
         val intent = android.content.Intent("com.mimi.livesubtitle.NEW_SUBTITLE")
         intent.putExtra("subtitle_text", text)
-        sendBroadcast(intent)
+        sendBroadcast(intent, "จ.mimi.livesubtitle.permission.RECEIVE_SUBTITLE")
     }
 
     private fun appendLog(text: String) {
@@ -179,6 +121,7 @@ class AudioCaptureService : Service() {
         isRunning = false
         captureThread?.interrupt()
         audioRecord?.release()
+        mediaProjection?.unregisterCallback(null)
         mediaProjection?.stop()
         super.onDestroy()
     }
