@@ -112,16 +112,16 @@ class MainActivity : AppCompatActivity() {
         root.addView(heading)
         val s = settingsStore.load()
 
-        addSlider(root, "ขนาดตัวอักษร", 12, 32, s.fontSizeSp.toInt(), { "$it sp" }) {
-            saveSettings { it.copy(fontSizeSp = it.toFloat()) }
+        addSlider(root, "ขนาดตัวอักษร", 12, 32, s.fontSizeSp.toInt(), { "$it sp" }) { value ->
+            saveSettings { current -> current.copy(fontSizeSp = value.toFloat()) }
         }
-        addSlider(root, "ความทึบพื้นหลัง", 0, 95, (s.backgroundAlpha * 100).toInt(), { "$it%" }) {
-            saveSettings { it.copy(backgroundAlpha = it / 100f) }
+        addSlider(root, "ความทึบพื้นหลัง", 0, 95, (s.backgroundAlpha * 100).toInt(), { "$it%" }) { value ->
+            saveSettings { current -> current.copy(backgroundAlpha = value / 100f) }
         }
         addSlider(root, "ซ่อนแถบควบคุมอัตโนมัติ", 0, 15000, s.overlayAutoHideMs.toInt(), {
             if (it == 0) "ไม่ซ่อน" else "${it / 1000.0} วินาที"
-        }) {
-            saveSettings { it.copy(overlayAutoHideMs = it.toLong()) }
+        }) { value ->
+            saveSettings { current -> current.copy(overlayAutoHideMs = value.toLong()) }
         }
         addSwitch(root, "แสดงต้นฉบับคู่กับคำแปล", s.bilingual) { checked ->
             saveSettings { it.copy(bilingual = checked) }
