@@ -173,7 +173,7 @@ class AudioCaptureService : Service() {
                 }
                 lastAsrLatencyMs = SystemClock.elapsedRealtime() - asrStartedAt
                 if (rawTranscript.isBlank()) continue
-                val transcript = mergeTranscript(lastAcceptedTranscript, rawTranscript)
+                val transcript = TranscriptDeduplicator.deduplicate(lastAcceptedTranscript, rawTranscript)
                 if (transcript.isBlank() || transcript == lastAcceptedTranscript) {
                     publishStatus("ASR_DUPLICATE", "ASR_DUPLICATE_SUPPRESSED: transcript ซ้ำกับช่วงก่อนหน้า")
                     continue
@@ -350,28 +350,6 @@ class AudioCaptureService : Service() {
         subtitleSequence += 1
         publishStatus("PIPELINE_OVERLAY", "OVERLAY_UPDATED: seq=$subtitleSequence | RMS=${lastAudioRms.toInt()} | ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms")
         overlayController?.updateTranscripts(sourceTranscript, translatedTranscript, subtitleSequence)
-    }
-
-    private fun mergeTranscript(previous: String, current: String): String {
-        val clean = current.replace(Regex("\\s+"), " ").trim()
-        if (clean.isBlank()) return ""
-        if (previous.isBlank()) return clean
-        if (previous == clean || previous.endsWith(clean) || clean.startsWith(previous)) return clean
-        val maxOverlap = minOf(previous.length, clean.length, 80)
-        for (overlap in maxOverlap downTo 4) {
-            if (previous.takeLast(overlap).equals(clean.take(overlap), ignoreCase = true)) {
-                return previous + clean.drop(overlap)
-            }
-        }
-        val previousWords = previous.split(' ')
-        val currentWords = clean.split(' ')
-        val wordOverlap = minOf(previousWords.size, currentWords.size, 8)
-        for (count in wordOverlap downTo 2) {
-            if (previousWords.takeLast(count).joinToString(" ").equals(currentWords.take(count).joinToString(" "), true)) {
-                return (previousWords + currentWords.drop(count)).joinToString(" ")
-            }
-        }
-        return clean
     }
 
     private fun appendLog(text: String) {
