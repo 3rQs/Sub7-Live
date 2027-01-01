@@ -63,8 +63,8 @@ object GeminiClient {
 
         val recent = context.takeLast(4).joinToString("\n")
         val prompt = buildString {
-            append("Translate the following speech transcript into natural, accurate Thai. ")
-            append("Preserve the original meaning, tone, emotion, names, pronouns, honorifics, ")
+            append("Detect the source language automatically; Japanese and Chinese are common priority languages, but support any language. Translate into natural, accurate Thai. ")
+            append("Preserve meaning, emotion, speaker intent, names, domain terminology, pronouns, honorifics, and relationships. ")
             append("and relationships. Do not add details or omit spoken meaning. ")
             append("Use the preceding Thai lines only as context for consistency; do not repeat them. ")
             append("\nPrevious Thai context:\n")
@@ -94,18 +94,30 @@ object GeminiClient {
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        return client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                Log.e(TAG, "$stage HTTP ${response.code}: ${body.take(1200)}")
-                throw IllegalStateException("$stage HTTP ${response.code}: ${body.take(500)}")
+        var lastFailure: Exception? = null
+        repeat(3) { attempt ->
+            try {
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val retryable = response.code == 429 || response.code in 500..599
+                        val failure = IllegalStateException("$stage HTTP_${response.code}: ${body.take(500)}")
+                        if (!retryable || attempt == 2) throw failure
+                        lastFailure = failure
+                    } else {
+                        val result = extractText(JSONObject(body))
+                        if (result.isBlank()) throw IllegalStateException("$stage EMPTY_RESPONSE: no text returned")
+                        return result
+                    }
+                }
+            } catch (error: Exception) {
+                lastFailure = error
+                val message = error.message.orEmpty()
+                if (attempt == 2 || (message.contains("HTTP_4") && !message.contains("HTTP_429"))) throw error
             }
-            val result = extractText(JSONObject(body))
-            if (result.isBlank()) {
-                Log.e(TAG, "$stage returned no text: ${body.take(1200)}")
-            }
-            result
+            Thread.sleep(500L * (1L shl attempt))
         }
+        throw lastFailure ?: IllegalStateException("$stage REQUEST_FAILED: retries exhausted")
     }
 
     private fun extractText(root: JSONObject): String {
