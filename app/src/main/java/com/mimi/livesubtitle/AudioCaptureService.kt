@@ -52,7 +52,7 @@ class AudioCaptureService : Service() {
     private var audioChannel: Channel<ByteArray>? = null
     private var transcriptChannel: Channel<Pair<String, Long>>? = null
     private val contextBuffer = TranslationContextBuffer(capacity = 6)
-    private val deduplicator = TranscriptDeduplicator
+    private val deduplicator = object { private var last = ""; fun reset() { last = "" }; fun extractNewDelta(t: String): String { val c = t.trim(); if (c.isEmpty()) return ""; if (c == last) return ""; val d = if (last.isNotEmpty()) c.removePrefix(last).trim() else c; last = c; return d } }
 
     private val settingsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
