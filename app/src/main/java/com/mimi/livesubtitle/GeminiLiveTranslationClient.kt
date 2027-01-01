@@ -91,7 +91,7 @@ class GeminiLiveTranslationClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val detail = "HTTP_\${response?.code ?: 0}: \${t.message ?: t.javaClass.simpleName}"
+                val detail = "HTTP_${response?.code ?: 0}: ${t.message ?: t.javaClass.simpleName}"
                 failure.set(detail)
                 opened.countDown()
                 setupComplete.countDown()
@@ -99,7 +99,7 @@ class GeminiLiveTranslationClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                onStatus("LIVE_CLOSED", "WebSocket ปิด: $code \${reason.take(200)}")
+                onStatus("LIVE_CLOSED", "WebSocket ปิด: $code ${reason.take(200)}")
             }
         })
 

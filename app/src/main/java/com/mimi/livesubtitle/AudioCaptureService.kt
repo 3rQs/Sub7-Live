@@ -38,6 +38,7 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.sqrt
+import java.util.concurrent.atomic.AtomicLong
 
 class AudioCaptureService : Service() {
     private var mediaProjection: MediaProjection? = null
@@ -63,6 +64,7 @@ class AudioCaptureService : Service() {
     private var liveTranslationClient: GeminiLiveTranslationClient? = null
     private val liveTurnText = StringBuilder()
     private val contextBuffer = TranslationContextBuffer()
+    private val droppedAudioFrames = AtomicLong(0)
 
     private val settingsReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -167,7 +169,7 @@ class AudioCaptureService : Service() {
         }
         publishStatus("AUDIO_INIT", "กำลังเตรียม AudioPlaybackCapture และ AudioRecord")
         // Continuous cloud translation replaces VAD -> ASR -> translate serial requests.
-        val channel = Channel<ByteArray>(capacity = 20, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val channel = Channel<ByteArray>(capacity = 20, onBufferOverflow = BufferOverflow.DROP_OLDEST, onUndeliveredElement = { droppedAudioFrames.incrementAndGet() })
         liveAudioChannel = channel
         val liveClient = GeminiLiveTranslationClient(
             apiKey = geminiApiKey.orEmpty(),
@@ -288,7 +290,7 @@ class AudioCaptureService : Service() {
                                 "AUDIO_METRICS",
                                 "รับข้อมูล ${totalBytes / 1024} KB | chunks=$readChunks | " +
                                     "RMS=${averageRms.toInt()} (${if (averageRms > 0) (20.0 * kotlin.math.log10(averageRms / 32768.0)).toInt() else -96} dBFS) | ASR=${lastAsrLatencyMs}ms | TH=${lastTranslationLatencyMs}ms | silent=$silentChunks | " +
-                                    "VAD=$vadSegments | queue_drop=$droppedUtterances"
+                                    "VAD=$vadSegments | queue_evicted=${droppedAudioFrames.get()} | send_fail=$droppedUtterances"
                             )
                             lastMetricsAt = now
                         }
@@ -306,7 +308,7 @@ class AudioCaptureService : Service() {
                 publishStatus(
                     "AUDIO_SUMMARY",
                     "สิ้นสุดการจับเสียง: ${totalBytes / 1024} KB | chunks=$readChunks | " +
-                        "silent=$silentChunks | VAD=$vadSegments | queue_drop=$droppedUtterances"
+                        "silent=$silentChunks | VAD=$vadSegments | queue_evicted=${droppedAudioFrames.get()} | send_fail=$droppedUtterances"
                 )
                 runCatching { recorder.stop() }
                 recorder.release()
