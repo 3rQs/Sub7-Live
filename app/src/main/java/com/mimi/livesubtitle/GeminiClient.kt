@@ -51,7 +51,7 @@ object GeminiClient {
     private fun extractText(response: String): String? {
         val start = response.indexOf("\"text\":\"")
         if (start == -1) return null
-        val textStart = start + "\"text\":\".length"
+        val textStart = start + "\"text\":\"".length"
         val end = response.indexOf('"', textStart)
         return if (end == -1) response.substring(textStart) else response.substring(textStart, end)
     }
