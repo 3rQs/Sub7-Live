@@ -6,6 +6,8 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.io.ByteArrayOutputStream
 import org.json.JSONObject
 import java.io.Closeable
 import java.nio.ByteBuffer
@@ -31,13 +33,14 @@ class GeminiLiveTranslationClient(
     private val setupComplete = CountDownLatch(1)
     private val failure = AtomicReference<String?>(null)
     @Volatile private var socket: WebSocket? = null
+    private val pendingAudio = ByteArrayOutputStream()
+    private val audioLock = Any()
 
     fun connect() {
         require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
-        val request = Request.Builder()
-            .url("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
-            .header("x-goog-api-key", apiKey)
-            .build()
+        val websocketUrl = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+            .toHttpUrl().newBuilder().addQueryParameter("key", apiKey).build()
+        val request = Request.Builder().url(websocketUrl).build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 opened.countDown()
@@ -114,17 +117,22 @@ class GeminiLiveTranslationClient(
     fun sendPcm44100(pcm: ByteArray) {
         val active = socket ?: error("LIVE_SOCKET_NOT_CONNECTED")
         val converted = resample44100To16000(pcm)
-        val frameBytes = 3200
-        var offset = 0
-        while (offset < converted.size) {
-            val count = minOf(frameBytes, converted.size - offset)
-            val frame = converted.copyOfRange(offset, offset + count)
-            val audio = JSONObject()
-                .put("data", Base64.encodeToString(frame, Base64.NO_WRAP))
-                .put("mimeType", "audio/pcm;rate=16000")
-            val message = JSONObject().put("realtimeInput", JSONObject().put("audio", audio))
-            if (!active.send(message.toString())) error("LIVE_SOCKET_SEND_FAILED")
-            offset += count
+        synchronized(audioLock) {
+            pendingAudio.write(converted)
+            val bytes = pendingAudio.toByteArray()
+            val frameBytes = 3200 // exactly 100 ms at 16 kHz mono PCM16
+            var offset = 0
+            while (bytes.size - offset >= frameBytes) {
+                val frame = bytes.copyOfRange(offset, offset + frameBytes)
+                val audio = JSONObject()
+                    .put("data", Base64.encodeToString(frame, Base64.NO_WRAP))
+                    .put("mimeType", "audio/pcm;rate=16000")
+                val message = JSONObject().put("realtimeInput", JSONObject().put("audio", audio))
+                if (!active.send(message.toString())) error("LIVE_SOCKET_SEND_FAILED")
+                offset += frameBytes
+            }
+            pendingAudio.reset()
+            if (offset < bytes.size) pendingAudio.write(bytes, offset, bytes.size - offset)
         }
     }
 
