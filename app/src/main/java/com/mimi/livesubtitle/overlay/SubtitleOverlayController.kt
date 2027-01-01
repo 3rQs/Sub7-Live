@@ -160,7 +160,7 @@ class SubtitleOverlayController(
             clampAndApply(persist = true, reason = "show-update")
             return
         }
-        settings = initial.copy(bilingual = false, playTranslatedAudio = false)
+        settings = initial.copy(playTranslatedAudio = false)
         customTextColor = initial.overlayTextColor
         customBgColor = initial.overlayBackgroundColor
         lastOrientation = context.resources.configuration.orientation
@@ -220,16 +220,16 @@ class SubtitleOverlayController(
     }
 
     fun updateSettings(value: UserSettings) {
-        val bilingualChanged = false
+        val bilingualChanged = value.bilingual != settings.bilingual
         val fontChanged = value.fontSizeSp != settings.fontSizeSp
-        settings = value.copy(bilingual = false, playTranslatedAudio = false)
+        settings = value.copy(playTranslatedAudio = false)
         customTextColor = value.overlayTextColor
         customBgColor = value.overlayBackgroundColor
         syncingPanelControls = true
         fontSlider?.progress = (value.fontSizeSp.toInt() - 12).coerceIn(0, 20)
         backgroundSlider?.progress = (value.backgroundAlpha * 100).toInt().coerceIn(0, 95)
         volumeSlider?.progress = (value.translatedVolume * 100).toInt().coerceIn(0, 200)
-        bilingualToggle?.isChecked = false
+        bilingualToggle?.isChecked = value.bilingual
         voiceToggle?.isChecked = value.playTranslatedAudio
         syncingPanelControls = false
         voiceGroup?.visibility = if (providerHasVoice()) View.VISIBLE else View.GONE
@@ -1404,7 +1404,7 @@ class SubtitleOverlayController(
         }
     }
 
-    private fun effectiveBilingual(): Boolean = false
+    private fun effectiveBilingual(): Boolean = settings.bilingual && !sameLanguageMode
 
     /** Switch bilingual (split + divider) vs translation-only (full height scroll). */
     private fun applyLayoutMode() {
