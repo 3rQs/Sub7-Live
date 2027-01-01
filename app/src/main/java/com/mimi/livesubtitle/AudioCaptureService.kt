@@ -9,11 +9,13 @@ import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.media.projection.MediaProjectionManager
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileWriter
 
@@ -21,10 +23,19 @@ class AudioCaptureService : Service() {
 
     private var mediaProjection: MediaProjection? = null
     private var audioRecord: AudioRecord? = null
-    private var captureThread: kotlin.concurrent.Thread? = null
+    private var captureJob: Job? = null
+    private var coroutineScope: CoroutineScope? = null
     private var isRunning = false
     private var logFilePath: String? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // PHASE 2: VAD + RateLimiter + Segmentation
+    private val vad = VoiceActivityDetector(
+        sampleRate = 44100,
+        energyThreshold = 300.0,
+        silenceDurationMs = 800,
+        maxSegmentDurationMs = 5000
+    )
+    private val rateLimiter = MutableRateLimiter(minIntervalMs = 1500)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val resultCode = intent?.getIntExtra("result_code", android.app.Activity.RESULT_CANCELED) ?: android.app.Activity.RESULT_CANCELED
@@ -72,19 +83,60 @@ class AudioCaptureService : Service() {
 
         audioRecord!!.startRecording()
 
-        captureThread = kotlin.concurrent.thread(name = "AudioCaptureThread", isDaemon = true) {
+        // PHASE 2: ใช้ Coroutines แทน kotlin.concurrent.thread
+        coroutineScope = CoroutineScope(Dispatchers.Default)
+        captureJob = coroutineScope!!.launch {
             val buffer = ByteArray(minBufferSize * 2)
             while (isRunning && audioRecord != null) {
                 val read = audioRecord!!.read(buffer, 0, buffer.size)
                 if (read > 0) {
                     val pcmData = java.util.Arrays.copyOf(buffer, read)
-                    GeminiClient.sendAudio(this@AudioCaptureService, pcmData, sampleRate) ?: run {
-                        Log.w("Sub7Live", "Gemini returned empty result")
-                    }
+                    processAudioChunk(pcmData, sampleRate)
                 }
             }
             audioRecord!!.stop()
             audioRecord!!.release()
+        }
+    }
+
+    /**
+     * PHASE 2: ประมวลผลชุดเสียงด้วย VAD + RateLimiter + Segmentation
+     * กรองเสียงที่ไม่ใช่พูด buffer เป็นเซกเมนต์แล้วค่อยส่งไป Gemini
+     */
+    private fun processAudioChunk(pcm: ByteArray, sampleRate: Int) {
+        val result = vad.process(pcm)
+
+        when (result) {
+            VoiceActivityDetector.SegmentResult.READY,
+            VoiceActivityDetector.SegmentResult.MAX_DURATION -> {
+                val segment = vad.takeSegment()
+                if (segment.size > 1024) {
+                    // PHASE 2: Rate Limiting กันการส่งบ่อยเกินไป
+                    if (rateLimiter.tryAcquire()) {
+                        sendSegmentToGemini(segment, sampleRate)
+                    } else {
+                        Log.w("Sub7Live", "Rate limit active, skipping segment")
+                    }
+                }
+            }
+            VoiceActivityDetector.SegmentResult.NONE -> {
+                // ยังสะสมเสียงต่อไป
+            }
+        }
+    }
+
+    private fun sendSegmentToGemini(segment: ByteArray, sampleRate: Int) {
+        coroutineScope!!.launch {
+            val text = GeminiClient.sendAudioSuspend(this@AudioCaptureService, segment, sampleRate)
+            if (text != null && text.isNotEmpty()) {
+                // กลับไป main thread สำหรับ broadcast
+                withContext(Dispatchers.Main) {
+                    broadcastSubtitle(text)
+                    appendLog(text)
+                }
+            } else {
+                Log.w("Sub7Live", "Gemini returned empty result")
+            }
         }
     }
 
@@ -119,7 +171,8 @@ class AudioCaptureService : Service() {
 
     override fun onDestroy() {
         isRunning = false
-        captureThread?.interrupt()
+        captureJob?.cancel()
+        coroutineScope = null
         audioRecord?.release()
         mediaProjection?.unregisterCallback(null)
         mediaProjection?.stop()
