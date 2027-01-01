@@ -161,6 +161,14 @@ class AudioCaptureService : Service() {
         utteranceChannel = channel
         serviceScope.launch {
             for (pcm in channel) {
+                if (GeminiClient.isTranslationCoolingDown()) {
+                    val waitSeconds = GeminiClient.translationCooldownRemainingMs() / 1000L
+                    publishStatus(
+                        "PIPELINE_PAUSED_QUOTA",
+                        "TRANSLATION_QUOTA_COOLDOWN: พักการส่ง ASR/Translation ชั่วคราว เหลือ ${waitSeconds}s เพื่อไม่ให้เสียโควตาซ้ำ"
+                    )
+                    continue
+                }
                 publishStatus("ASR_REQUEST", "ส่งเสียง ${pcm.size} bytes ไป Gemini Transcribe 1")
                 publishStatus("PIPELINE_ASR", "ASR_RUNNING: ส่งเสียง ${pcm.size} bytes ไป Gemini Transcribe 1")
                 val asrStartedAt = SystemClock.elapsedRealtime()
@@ -188,7 +196,12 @@ class AudioCaptureService : Service() {
                         geminiApiKey.orEmpty(), transcript, contextBuffer.snapshot()
                     ).trim()
                 } catch (error: Exception) {
-                    publishStatus("TRANSLATION_ERROR", "TRANSLATION_REQUEST_FAILED: ${error.message ?: error.javaClass.simpleName}")
+                    val status = if (error is GeminiClient.TranslationQuotaException) {
+                        "TRANSLATION_QUOTA_EXCEEDED"
+                    } else {
+                        "TRANSLATION_ERROR"
+                    }
+                    publishStatus(status, "TRANSLATION_REQUEST_FAILED: ${error.message ?: error.javaClass.simpleName}")
                     Log.e(TAG, "Thai translation request failed", error)
                     ""
                 }
