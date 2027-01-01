@@ -9,7 +9,7 @@ import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
-import android.media.MediaProjection
+import android.media.projection.MediaProjection
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.MediaRecorder
 import android.media.projection.MediaProjectionManager
@@ -136,7 +136,7 @@ class AudioCaptureService : Service() {
         val recorder = AudioRecord.Builder()
             .setAudioFormat(format)
             .setBufferSizeInBytes(minBufferSize * 2)
-            .setPlaybackCaptureConfig(config)
+            .setAudioPlaybackCaptureConfig(config)
             .build()
         audioRecord = recorder
         recorder.startRecording()
