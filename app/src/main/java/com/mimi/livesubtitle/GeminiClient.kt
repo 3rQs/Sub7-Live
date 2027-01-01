@@ -1,7 +1,6 @@
 package com.mimi.livesubtitle
 
 import android.util.Base64
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -11,6 +10,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
@@ -18,12 +18,11 @@ import java.util.concurrent.TimeUnit
 /**
  * Two-stage speech pipeline:
  * 1) Gemini Transcribe 1 performs source-language ASR.
- * 2) Gemini 3.8 Flash translates the transcript into Thai.
+ * 2) Translation prefers the higher-quota Flash-Lite model and falls back to Flash.
  */
 object GeminiClient {
-    private const val TAG = "GeminiClient"
     private const val ASR_MODEL = "gemini-transcribe-1"
-    private const val TRANSLATION_MODEL = "gemini-3.8-flash"
+    private val TRANSLATION_MODELS = listOf("gemini-3.5-flash-lite", "gemini-3.8-flash")
     private const val INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
     private val client = OkHttpClient.Builder()
@@ -31,6 +30,18 @@ object GeminiClient {
         .readTimeout(45, TimeUnit.SECONDS)
         .callTimeout(60, TimeUnit.SECONDS)
         .build()
+
+    @Volatile private var translationCooldownUntilMs = 0L
+    @Volatile private var translationCooldownDetail = ""
+
+    class TranslationQuotaException(val retryAfterMs: Long, detail: String) :
+        IllegalStateException(detail)
+
+    fun isTranslationCoolingDown(): Boolean =
+        System.currentTimeMillis() < translationCooldownUntilMs
+
+    fun translationCooldownRemainingMs(): Long =
+        (translationCooldownUntilMs - System.currentTimeMillis()).coerceAtLeast(0L)
 
     suspend fun transcribeAudio(apiKey: String, pcm: ByteArray, sampleRate: Int): String =
         withContext(Dispatchers.IO) {
@@ -49,7 +60,7 @@ object GeminiClient {
                 .put("generation_config", JSONObject()
                     .put("transcription_config", transcriptionConfig))
 
-            val result = postInteraction(apiKey, payload, "ASR")
+            val result = postInteraction(apiKey, payload, "ASR", ASR_MODEL)
             result.ifBlank { throw IllegalStateException("ASR returned an empty transcript") }
         }
 
@@ -60,6 +71,14 @@ object GeminiClient {
     ): String = withContext(Dispatchers.IO) {
         require(apiKey.isNotBlank()) { "Gemini API Key is missing" }
         require(transcript.isNotBlank()) { "Transcript is empty" }
+
+        val remaining = translationCooldownRemainingMs()
+        if (remaining > 0L) {
+            throw TranslationQuotaException(
+                remaining,
+                "TRANSLATION_QUOTA_COOLDOWN: รออีก ${remaining / 1000}s ก่อนลองใหม่"
+            )
+        }
 
         val recent = context.takeLast(3).joinToString("\n")
         val prompt = buildString {
@@ -74,18 +93,49 @@ object GeminiClient {
             append("\n\nReturn only the Thai translation. No explanations, labels, or markdown.")
         }
         val payload = JSONObject()
-            .put("model", TRANSLATION_MODEL)
             .put("input", JSONArray().put(JSONObject()
                 .put("type", "text")
                 .put("text", prompt)))
-            .put("generation_config", JSONObject()
-                .put("temperature", 0.2))
+            .put("generation_config", JSONObject().put("temperature", 0.2))
 
-        val result = postInteraction(apiKey, payload, "TRANSLATION")
-        result.ifBlank { throw IllegalStateException("Translation returned empty text") }
+        var lastQuotaFailure: HttpStatusException? = null
+        for (model in TRANSLATION_MODELS) {
+            try {
+                val result = postInteraction(apiKey, JSONObject(payload.toString()).put("model", model), "TRANSLATION", model)
+                if (result.isNotBlank()) return@withContext result
+            } catch (error: HttpStatusException) {
+                if (error.statusCode == 429) {
+                    lastQuotaFailure = error
+                    continue
+                }
+                throw error
+            }
+        }
+
+        val quotaError = lastQuotaFailure
+        if (quotaError != null) {
+            val delayMs = parseRetryDelayMs(quotaError.responseBody).coerceAtLeast(5 * 60 * 1000L)
+            translationCooldownUntilMs = System.currentTimeMillis() + delayMs
+            translationCooldownDetail = quotaError.responseBody.take(300)
+            throw TranslationQuotaException(
+                delayMs,
+                "TRANSLATION_QUOTA_EXCEEDED: ทุกโมเดลสำรองตอบ HTTP_429; พักการส่งคำขอ ${delayMs / 60000} นาที. ${translationCooldownDetail}"
+            )
+        }
+        throw IllegalStateException("TRANSLATION_FAILED: ไม่มีโมเดลแปลภาษาที่ส่งผลลัพธ์ได้")
     }
 
-    private fun postInteraction(apiKey: String, payload: JSONObject, stage: String): String {
+    private class HttpStatusException(
+        val statusCode: Int,
+        val responseBody: String
+    ) : IllegalStateException("HTTP_$statusCode: ${responseBody.take(500)}")
+
+    private fun postInteraction(
+        apiKey: String,
+        payload: JSONObject,
+        stage: String,
+        model: String
+    ): String {
         val request = Request.Builder()
             .url(INTERACTIONS_URL)
             .header("x-goog-api-key", apiKey)
@@ -100,24 +150,42 @@ object GeminiClient {
                 client.newCall(request).execute().use { response ->
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
-                        val retryable = response.code == 429 || response.code in 500..599
-                        val failure = IllegalStateException("$stage HTTP_${response.code}: ${body.take(500)}")
-                        if (!retryable || attempt == 2) throw failure
+                        val failure = HttpStatusException(response.code, "$stage/$model: $body")
+                        // A 429 is a quota/rate-limit signal, not a transient server error.
+                        // Never hammer the same model with immediate retries.
+                        if (response.code == 429 || response.code in 400..499 && response.code != 408) {
+                            throw failure
+                        }
+                        if (attempt == 2) throw failure
                         lastFailure = failure
                     } else {
-                        val result = extractText(JSONObject(body))
-                        if (result.isBlank()) throw IllegalStateException("$stage EMPTY_RESPONSE: no text returned")
+                        val root = JSONObject(body)
+                        val result = extractText(root)
+                        if (result.isBlank()) {
+                            val status = root.optString("status", "unknown")
+                            throw IllegalStateException("$stage EMPTY_RESPONSE: status=$status, model=$model, keys=${root.keys().asSequence().toList()}")
+                        }
                         return result
                     }
                 }
-            } catch (error: Exception) {
+            } catch (error: IOException) {
                 lastFailure = error
-                val message = error.message.orEmpty()
-                if (attempt == 2 || (message.contains("HTTP_4") && !message.contains("HTTP_429"))) throw error
+                if (attempt == 2) throw error
             }
             Thread.sleep(500L * (1L shl attempt))
         }
-        throw lastFailure ?: IllegalStateException("$stage REQUEST_FAILED: retries exhausted")
+        throw lastFailure ?: IllegalStateException("$stage/$model REQUEST_FAILED: retries exhausted")
+    }
+
+    private fun parseRetryDelayMs(body: String): Long {
+        val match = Regex(
+            "retry in (?:(\\d+)h)?\\s*(?:(\\d+)m)?\\s*(?:(\\d+)s)?",
+            RegexOption.IGNORE_CASE
+        ).find(body) ?: return 60 * 60 * 1000L
+        val hours = match.groupValues[1].toLongOrNull() ?: 0L
+        val minutes = match.groupValues[2].toLongOrNull() ?: 0L
+        val seconds = match.groupValues[3].toLongOrNull() ?: 0L
+        return (hours * 3600L + minutes * 60L + seconds) * 1000L
     }
 
     private fun extractText(root: JSONObject): String {
@@ -129,6 +197,13 @@ object GeminiClient {
             for (i in 0 until outputs.length()) {
                 val item = outputs.optJSONObject(i) ?: continue
                 item.optString("text").takeIf { it.isNotBlank() }?.let(collected::add)
+                val content = item.optJSONArray("content")
+                if (content != null) {
+                    for (j in 0 until content.length()) {
+                        content.optJSONObject(j)?.optString("text")
+                            ?.takeIf { it.isNotBlank() }?.let(collected::add)
+                    }
+                }
             }
         }
 
