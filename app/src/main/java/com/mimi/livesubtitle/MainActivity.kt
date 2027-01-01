@@ -72,7 +72,10 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         ContextCompat.registerReceiver(
-            this, subtitleReceiver, IntentFilter(ACTION_NEW_SUBTITLE),
+            this, subtitleReceiver, IntentFilter().apply {
+                addAction(ACTION_NEW_SUBTITLE)
+                addAction(ACTION_RUNTIME_STATUS)
+            },
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
     }
